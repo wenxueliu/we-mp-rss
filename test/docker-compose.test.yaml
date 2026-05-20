@@ -1,0 +1,34 @@
+services:
+  backend:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: we-mp-rss-backend:test
+    container_name: we-mp-rss-test
+    restart: unless-stopped
+    env_file:
+      - .env.test
+    environment:
+      DB: sqlite:///app/test/data/db_test.db
+      DEBUG: "True"
+      AUTO_RELOAD: "True"
+    ports:
+      - "25809:8001"
+    volumes:
+      - ../apis:/app/apis
+      - ../core:/app/core
+      - ../driver:/app/driver
+      - ../jobs:/app/jobs
+      - ../migrations:/app/migrations
+      - ../public:/app/public
+      - ../schemas:/app/schemas
+      - ../tools:/app/tools
+      - ../views:/app/views
+      - ../adapters:/app/adapters
+      - ../main.py:/app/main.py
+      - ../web.py:/app/web.py
+      - ../init_sys.py:/app/init_sys.py
+      - ../data_sync.py:/app/data_sync.py
+      - ../job.py:/app/job.py
+      - ../static:/app/static
+      - ./data:/app/test/data

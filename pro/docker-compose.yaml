@@ -1,0 +1,13 @@
+services:
+  we-mp-rss:
+    image: ghcr.io/rachelos/we-mp-rss:latest
+    container_name: we-mp-rss
+    restart: unless-stopped
+    env_file:
+      - ./.env
+    environment:
+      DB: sqlite:///app/data/db.db
+    ports:
+      - "25808:8001"
+    volumes:
+      - ./data:/app/data
