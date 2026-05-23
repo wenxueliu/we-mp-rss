@@ -97,7 +97,7 @@ def main():
     parser = argparse.ArgumentParser(description="Query liked articles from the database.")
     parser.add_argument(
         "--db",
-        default="/home/chengnanfeng/code/we-mp-rss/data/db.db",
+        default="data/db.db",
         help="Path to the SQLite database",
     )
     parser.add_argument(

@@ -21,8 +21,8 @@ check_package() {
     fi
 }
 # 检查所有需要的包
-packages=("wget" "git" "build-essential" "zlib1g-dev" 
-          "libgdbm-dev" "libnss3-dev" "libssl-dev" "libreadline-dev" 
+packages=("wget" "git" "build-essential" "zlib1g-dev"
+          "libgdbm-dev" "libnss3-dev" "libssl-dev" "libreadline-dev"
           "libffi-dev" "libsqlite3-dev" "procps" )
 
 
@@ -67,21 +67,17 @@ cat /app/environment.sh
 source /app/environment.sh
 echo "source /app/environment.sh
 source $plant/bin/activate">/etc/profile
-# pip3 install --upgrade pip
 
-# 检查requirements.txt更新
-if [ -f "requirements.txt" ]; then
-    CURRENT_MD5=$(md5sum requirements.txt | cut -d' ' -f1)
-    OLD_MD5_FILE="${PLANT_PATH}/requirements.txt.md5"
-    
-    if [ -f "$OLD_MD5_FILE" ] && [ "$CURRENT_MD5" = "$(cat $OLD_MD5_FILE)" ]; then
-        echo "requirements.txt未更新，跳过安装"
-    else
-        echo "安装requirements.txt依赖..."
-        pip3 install -r requirements.txt
-        echo $CURRENT_MD5 > $OLD_MD5_FILE
-    fi
-fi 
+# 安装 Poetry（如果未安装）
+if ! command -v poetry &> /dev/null; then
+    echo "安装 Poetry..."
+    pip3 install poetry
+fi
+
+# 使用 Poetry 安装 Python 依赖（安装到当前激活的 venv 中）
+echo "安装 Python 依赖..."
+export POETRY_VIRTUALENVS_CREATE=false
+poetry install --with extended,full --no-interaction
 
 INSTALL=${INSTALL:-False}
 # 根据环境变量决定是否安装浏览器

@@ -13,9 +13,11 @@ RUN apt-get update && apt-get install -y \
 # 设置工作目录
 WORKDIR /app
 
-# 复制 requirements.txt 文件
-COPY requirements.txt .
+# 复制 Poetry 配置文件（构建上下文需为仓库根目录）
+COPY pyproject.toml poetry.lock ./
 
-# 安装 Python 依赖
-RUN pip3 install --no-cache-dir -r requirements.txt -i https://mirrors.huaweicloud.com/repository/pypi/simple
+# 安装 Poetry 和 Python 依赖
+RUN pip3 install poetry && \
+    poetry config virtualenvs.create false && \
+    poetry install --with extended --no-interaction
 
