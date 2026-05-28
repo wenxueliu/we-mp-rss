@@ -115,25 +115,25 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watchEffect } from 'vue'
-import { useRouter, useRoute } from 'vue-router'
+import { ref, watchEffect } from "vue";
+import { useRouter, useRoute } from "vue-router";
 
-const router = useRouter()
-const route = useRoute()
-const selectedKeys = ref<string[]>(['/'])
+const router = useRouter();
+const route = useRoute();
+const selectedKeys = ref<string[]>(["/"]);
 
 watchEffect(() => {
-  selectedKeys.value = [route.path]
-})
+  selectedKeys.value = [route.path];
+});
 
 const handleMenuClick = (key: string) => {
-  if (route.path === key) return
+  if (route.path === key) return;
   router.push(key).catch((err) => {
-    if (!err.message?.includes('Avoided redundant navigation')) {
-      console.error('路由导航失败:', err)
+    if (!err.message?.includes("Avoided redundant navigation")) {
+      // 静默处理路由导航错误
     }
-  })
-}
+  });
+};
 </script>
 
 <style scoped>
