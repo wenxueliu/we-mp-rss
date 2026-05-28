@@ -14,12 +14,7 @@
     </a-skeleton>
 
     <!-- 错误态 -->
-    <a-alert
-      v-else-if="error"
-      type="error"
-      :title="error"
-      closable
-    >
+    <a-alert v-else-if="error" type="error" :title="error" closable>
       <template #action>
         <a-button size="small" @click="fetchDetail">重试</a-button>
       </template>
@@ -46,14 +41,18 @@
           <div class="overview-item">
             <span class="overview-label">全量同步</span>
             <span class="overview-value">
-              <code v-if="statusInfo?.full_sync_cron">{{ statusInfo.full_sync_cron }}</code>
+              <code v-if="statusInfo?.full_sync_cron">{{
+                statusInfo.full_sync_cron
+              }}</code>
               <span v-else class="text-muted">未配置</span>
             </span>
           </div>
           <div class="overview-item">
             <span class="overview-label">增量同步</span>
             <span class="overview-value">
-              <code v-if="statusInfo?.incremental_sync_cron">{{ statusInfo.incremental_sync_cron }}</code>
+              <code v-if="statusInfo?.incremental_sync_cron">{{
+                statusInfo.incremental_sync_cron
+              }}</code>
               <span v-else class="text-muted">未配置</span>
             </span>
           </div>
@@ -100,7 +99,10 @@
           </div>
         </template>
 
-        <a-empty v-if="!metadataLoading && !metadata.length" description="暂无采集记录" />
+        <a-empty
+          v-if="!metadataLoading && !metadata.length"
+          description="暂无采集记录"
+        />
 
         <a-table
           v-else
@@ -117,16 +119,16 @@
           :bordered="false"
         >
           <template #sync_type="{ record }">
-            <a-tag :color="record.sync_type === 'incremental' ? 'blue' : 'purple'" size="small">
-              {{ record.sync_type === 'incremental' ? '增量' : '全量' }}
+            <a-tag
+              :color="record.sync_type === 'incremental' ? 'blue' : 'purple'"
+              size="small"
+            >
+              {{ record.sync_type === "incremental" ? "增量" : "全量" }}
             </a-tag>
           </template>
 
           <template #last_status="{ record }">
-            <a-tag
-              :color="statusTagColor(record.last_status)"
-              size="small"
-            >
+            <a-tag :color="statusTagColor(record.last_status)" size="small">
               {{ record.last_status }}
             </a-tag>
           </template>
@@ -148,122 +150,130 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import { Message } from '@arco-design/web-vue'
+import { ref, computed, onMounted } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import { Message } from "@arco-design/web-vue";
 import {
   IconLeft,
   IconThunderbolt,
   IconRefresh,
-} from '@arco-design/web-vue/es/icon'
-import CollectorStatusBadge from './components/CollectorStatusBadge.vue'
+} from "@arco-design/web-vue/es/icon";
+import CollectorStatusBadge from "./components/CollectorStatusBadge.vue";
 import {
   getCollectorStatus,
   queryMetadata,
   triggerSync,
   type CollectorStatus,
   type SyncMetadata,
-} from '@/api/collector'
+} from "@/api/collector";
 
-const route = useRoute()
-const router = useRouter()
-const source = computed(() => route.params.source as string)
+const route = useRoute();
+const router = useRouter();
+const source = computed(() => route.params.source as string);
 
-const statusInfo = ref<CollectorStatus | null>(null)
-const metadata = ref<SyncMetadata[]>([])
-const loading = ref(true)
-const metadataLoading = ref(false)
-const syncing = ref(false)
-const error = ref('')
+const statusInfo = ref<CollectorStatus | null>(null);
+const metadata = ref<SyncMetadata[]>([]);
+const loading = ref(true);
+const metadataLoading = ref(false);
+const syncing = ref(false);
+const error = ref("");
 
 const columns = [
-  { title: '时间', slotName: 'started_at', width: 160 },
-  { title: '模式', slotName: 'sync_type', width: 80 },
-  { title: '状态', slotName: 'last_status', width: 110 },
-  { title: '获取数', dataIndex: 'items_fetched', width: 80 },
-  { title: '累计数', dataIndex: 'items_total', width: 80 },
-  { title: '错误信息', slotName: 'error_message', ellipsis: true },
-]
+  { title: "时间", slotName: "started_at", width: 160 },
+  { title: "模式", slotName: "sync_type", width: 80 },
+  { title: "状态", slotName: "last_status", width: 110 },
+  { title: "获取数", dataIndex: "items_fetched", width: 80 },
+  { title: "累计数", dataIndex: "items_total", width: 80 },
+  { title: "错误信息", slotName: "error_message", ellipsis: true },
+];
 
 const sourceLabel = computed(() => {
   switch (source.value) {
-    case 'zhihu': return '知乎'
-    case 'wx': return '微信公众号'
-    default: return source.value
+    case "zhihu":
+      return "知乎";
+    case "wx":
+      return "微信公众号";
+    default:
+      return source.value;
   }
-})
+});
 
 const lastSyncTime = computed(() => {
-  if (!statusInfo.value?.last_sync?.synced_at) return '暂无'
-  return formatDateTime(statusInfo.value.last_sync.synced_at)
-})
+  if (!statusInfo.value?.last_sync?.synced_at) return "暂无";
+  return formatDateTime(statusInfo.value.last_sync.synced_at);
+});
 
 const fetchDetail = async () => {
-  loading.value = true
-  error.value = ''
+  loading.value = true;
+  error.value = "";
   try {
-    statusInfo.value = await getCollectorStatus(source.value)
+    statusInfo.value = await getCollectorStatus(source.value);
   } catch (err: any) {
-    error.value = err || '加载采集器状态失败'
+    error.value = err || "加载采集器状态失败";
   } finally {
-    loading.value = false
+    loading.value = false;
   }
-}
+};
 
 const fetchMetadata = async () => {
-  metadataLoading.value = true
+  metadataLoading.value = true;
   try {
-    metadata.value = await queryMetadata(source.value, 20)
+    metadata.value = await queryMetadata(source.value, 20);
   } catch (err: any) {
-    Message.error(err || '加载采集记录失败')
+    Message.error(err || "加载采集记录失败");
   } finally {
-    metadataLoading.value = false
+    metadataLoading.value = false;
   }
-}
+};
 
-const handleSync = async (syncType: 'incremental' | 'full') => {
-  syncing.value = true
+const handleSync = async (syncType: "incremental" | "full") => {
+  syncing.value = true;
   try {
-    const result = await triggerSync(source.value, syncType)
-    Message.success(`同步完成: ${result.status}`)
-    await fetchDetail()
-    await fetchMetadata()
+    const result = await triggerSync(source.value, syncType);
+    Message.success(`同步完成: ${result.status}`);
+    await fetchDetail();
+    await fetchMetadata();
   } catch (err: any) {
-    Message.error(err || '触发同步失败')
+    Message.error(err || "触发同步失败");
   } finally {
-    syncing.value = false
+    syncing.value = false;
   }
-}
+};
 
 const statusTagColor = (status: string): string => {
   switch (status) {
-    case 'SUCCESS': return 'green'
-    case 'DUPLICATE': return 'orange'
-    case 'NO_MORE': return 'gray'
-    case 'ERROR': return 'red'
-    default: return 'gray'
+    case "SUCCESS":
+      return "green";
+    case "DUPLICATE":
+      return "orange";
+    case "NO_MORE":
+      return "gray";
+    case "ERROR":
+      return "red";
+    default:
+      return "gray";
   }
-}
+};
 
 const goBack = () => {
-  router.push('/collectors')
-}
+  router.push("/collectors");
+};
 
 const formatDateTime = (timeStr: string | undefined | null): string => {
-  if (!timeStr) return '—'
+  if (!timeStr) return "—";
   try {
-    const d = new Date(timeStr)
-    const pad = (n: number) => String(n).padStart(2, '0')
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+    const d = new Date(timeStr);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   } catch {
-    return timeStr
+    return timeStr;
   }
-}
+};
 
 onMounted(() => {
-  fetchDetail()
-  fetchMetadata()
-})
+  fetchDetail();
+  fetchMetadata();
+});
 </script>
 
 <style scoped>

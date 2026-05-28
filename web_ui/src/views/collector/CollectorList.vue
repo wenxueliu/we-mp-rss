@@ -3,14 +3,8 @@
     <!-- 页面标题 -->
     <div class="page-header">
       <div class="page-title-row">
-        <h2 class="page-title">
-          <icon-sync /> 采集管理
-        </h2>
-        <a-button
-          type="outline"
-          @click="refreshList"
-          :loading="loading"
-        >
+        <h2 class="page-title"><icon-sync /> 采集管理</h2>
+        <a-button type="outline" @click="refreshList" :loading="loading">
           <template #icon><icon-refresh /></template>
           刷新
         </a-button>
@@ -69,10 +63,7 @@
     </div>
 
     <!-- 空状态 -->
-    <a-empty
-      v-else-if="!filteredCollectors.length"
-      description="暂无采集器"
-    >
+    <a-empty v-else-if="!filteredCollectors.length" description="暂无采集器">
       <template #image>
         <icon-storage />
       </template>
@@ -103,11 +94,17 @@
           {{ lastSyncResult.source }}
         </a-descriptions-item>
         <a-descriptions-item label="同步类型">
-          {{ lastSyncResult.sync_type === 'incremental' ? '增量' : '全量' }}
+          {{ lastSyncResult.sync_type === "incremental" ? "增量" : "全量" }}
         </a-descriptions-item>
         <a-descriptions-item label="状态">
           <a-tag
-            :color="lastSyncResult.status === 'SUCCESS' ? 'green' : lastSyncResult.status === 'ERROR' ? 'red' : 'orange'"
+            :color="
+              lastSyncResult.status === 'SUCCESS'
+                ? 'green'
+                : lastSyncResult.status === 'ERROR'
+                  ? 'red'
+                  : 'orange'
+            "
           >
             {{ lastSyncResult.status }}
           </a-tag>
@@ -115,7 +112,10 @@
         <a-descriptions-item label="获取数量">
           {{ lastSyncResult.items_fetched }}
         </a-descriptions-item>
-        <a-descriptions-item v-if="lastSyncResult.error_message" label="错误信息">
+        <a-descriptions-item
+          v-if="lastSyncResult.error_message"
+          label="错误信息"
+        >
           {{ lastSyncResult.error_message }}
         </a-descriptions-item>
       </a-descriptions>
@@ -131,93 +131,97 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted } from 'vue'
-import { Message } from '@arco-design/web-vue'
+import { ref, reactive, computed, onMounted } from "vue";
+import { Message } from "@arco-design/web-vue";
 import {
   IconSync,
   IconRefresh,
   IconStorage,
-} from '@arco-design/web-vue/es/icon'
-import CollectorCard from './components/CollectorCard.vue'
-import CollectorConfigDrawer from './components/CollectorConfigDrawer.vue'
+} from "@arco-design/web-vue/es/icon";
+import CollectorCard from "./components/CollectorCard.vue";
+import CollectorConfigDrawer from "./components/CollectorConfigDrawer.vue";
 import {
   listCollectors,
   triggerSync,
   type CollectorInfo,
   type SyncResult,
-} from '@/api/collector'
+} from "@/api/collector";
 
-const collectors = ref<Record<string, CollectorInfo>>({})
-const loading = ref(false)
-const error = ref('')
-const activeFilter = ref<'all' | 'running' | 'error'>('all')
-const syncResultVisible = ref(false)
-const lastSyncResult = ref<SyncResult | null>(null)
-const configDrawerVisible = ref(false)
-const configSource = ref('')
+const collectors = ref<Record<string, CollectorInfo>>({});
+const loading = ref(false);
+const error = ref("");
+const activeFilter = ref<"all" | "running" | "error">("all");
+const syncResultVisible = ref(false);
+const lastSyncResult = ref<SyncResult | null>(null);
+const configDrawerVisible = ref(false);
+const configSource = ref("");
 
 const stats = computed(() => {
-  const entries = Object.values(collectors.value)
+  const entries = Object.values(collectors.value);
   return {
     total: entries.length,
-    running: entries.filter(c => c.status === 'running').length,
-    error: entries.filter(c => c.last_sync?.status === 'ERROR').length,
-  }
-})
+    running: entries.filter((c) => c.status === "running").length,
+    error: entries.filter((c) => c.last_sync?.status === "ERROR").length,
+  };
+});
 
 const filteredCollectors = computed(() => {
-  const entries = Object.entries(collectors.value)
+  const entries = Object.entries(collectors.value);
   switch (activeFilter.value) {
-    case 'running':
-      return Object.fromEntries(entries.filter(([, c]) => c.status === 'running'))
-    case 'error':
-      return Object.fromEntries(entries.filter(([, c]) => c.last_sync?.status === 'ERROR'))
+    case "running":
+      return Object.fromEntries(
+        entries.filter(([, c]) => c.status === "running"),
+      );
+    case "error":
+      return Object.fromEntries(
+        entries.filter(([, c]) => c.last_sync?.status === "ERROR"),
+      );
     default:
-      return collectors.value
+      return collectors.value;
   }
-})
+});
 
 const fetchCollectors = async () => {
-  loading.value = true
-  error.value = ''
+  loading.value = true;
+  error.value = "";
   try {
-    collectors.value = await listCollectors()
+    collectors.value = await listCollectors();
   } catch (err: any) {
-    error.value = err || '加载采集器列表失败'
+    error.value = err || "加载采集器列表失败";
   } finally {
-    loading.value = false
+    loading.value = false;
   }
-}
+};
 
 const refreshList = () => {
-  fetchCollectors()
-}
+  fetchCollectors();
+};
 
-const handleSync = async (source: string, syncType: 'incremental' | 'full') => {
+const handleSync = async (source: string, syncType: "incremental" | "full") => {
   try {
-    const result = await triggerSync(source, syncType)
-    lastSyncResult.value = result
-    syncResultVisible.value = true
+    const result = await triggerSync(source, syncType);
+    lastSyncResult.value = result;
+    syncResultVisible.value = true;
     // Refresh list to update status
-    await fetchCollectors()
+    await fetchCollectors();
   } catch (err: any) {
-    Message.error(err || '触发同步失败')
-    await fetchCollectors()
+    Message.error(err || "触发同步失败");
+    await fetchCollectors();
   }
-}
+};
 
 const handleOpenConfig = (source: string) => {
-  configSource.value = source
-  configDrawerVisible.value = true
-}
+  configSource.value = source;
+  configDrawerVisible.value = true;
+};
 
 const handleSaveConfig = (source: string, config: Record<string, any>) => {
-  Message.success(`采集器 ${source} 配置已保存`)
-}
+  Message.success(`采集器 ${source} 配置已保存`);
+};
 
 onMounted(() => {
-  fetchCollectors()
-})
+  fetchCollectors();
+});
 </script>
 
 <style scoped>

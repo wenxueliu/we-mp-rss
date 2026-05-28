@@ -17,9 +17,7 @@
           v-model="form.fullSyncCron"
           placeholder="如: 0 3 * * 0 (每周日3点)"
         />
-        <template #help>
-          为空表示不启用全量更新
-        </template>
+        <template #help> 为空表示不启用全量更新 </template>
       </a-form-item>
 
       <a-form-item label="增量更新 Cron 表达式">
@@ -27,9 +25,7 @@
           v-model="form.incrementalSyncCron"
           placeholder="如: */30 * * * * (每30分钟)"
         />
-        <template #help>
-          为空表示不启用增量更新
-        </template>
+        <template #help> 为空表示不启用增量更新 </template>
       </a-form-item>
 
       <a-form-item label="每页采集数量">
@@ -54,57 +50,63 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
-import { Message } from '@arco-design/web-vue'
+import { reactive, ref, watch } from "vue";
+import { Message } from "@arco-design/web-vue";
 
-const props = withDefaults(defineProps<{
-  visible: boolean
-  source: string
-}>(), {
-  visible: false,
-  source: '',
-})
+const props = withDefaults(
+  defineProps<{
+    visible: boolean;
+    source: string;
+  }>(),
+  {
+    visible: false,
+    source: "",
+  },
+);
 
 const emit = defineEmits<{
-  'update:visible': [value: boolean]
-  save: [source: string, config: Record<string, any>]
-}>()
+  "update:visible": [value: boolean];
+  save: [source: string, config: Record<string, any>];
+}>();
 
-const saving = ref(false)
+const saving = ref(false);
 
 const form = reactive({
   enabled: true,
-  fullSyncCron: '',
-  incrementalSyncCron: '',
+  fullSyncCron: "",
+  incrementalSyncCron: "",
   maxPerPage: 20,
   maxPages: 10,
-})
+});
 
-watch(() => props.visible, (val) => {
-  if (val) {
-    // Reset to defaults when opened
-    form.enabled = true
-    form.fullSyncCron = ''
-    form.incrementalSyncCron = ''
-    form.maxPerPage = 20
-    form.maxPages = 10
-  }
-})
+watch(
+  () => props.visible,
+  (val) => {
+    if (val) {
+      // Reset to defaults when opened
+      form.enabled = true;
+      form.fullSyncCron = "";
+      form.incrementalSyncCron = "";
+      form.maxPerPage = 20;
+      form.maxPages = 10;
+    }
+  },
+);
 
 const handleCancel = () => {
-  emit('update:visible', false)
-}
+  emit("update:visible", false);
+};
 
 const handleSave = async () => {
-  saving.value = true
+  saving.value = true;
   try {
-    emit('save', props.source, { ...form })
-    Message.success('配置已保存')
-    emit('update:visible', false)
+    emit("save", props.source, { ...form });
+    Message.success("配置已保存");
+    emit("update:visible", false);
   } catch (err) {
-    Message.error('保存失败')
+    Message.error("保存失败");
   } finally {
-    saving.value = false
+    saving.value = false;
   }
-}
+};
 </script>

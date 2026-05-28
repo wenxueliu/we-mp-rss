@@ -1,9 +1,5 @@
 <template>
-  <a-card
-    class="collector-card"
-    :bordered="true"
-    :loading="loading"
-  >
+  <a-card class="collector-card" :bordered="true" :loading="loading">
     <template #title>
       <div class="card-header">
         <div class="card-header-left">
@@ -15,10 +11,7 @@
           />
         </div>
         <div class="card-header-right">
-          <a-popover
-            v-if="collector.last_sync"
-            position="bottom"
-          >
+          <a-popover v-if="collector.last_sync" position="bottom">
             <a-tag color="arcoblue" size="small">
               上次: {{ formatTime(collector.last_sync.synced_at) }}
             </a-tag>
@@ -47,14 +40,18 @@
         <div class="info-item">
           <span class="info-label">全量同步</span>
           <span class="info-value">
-            <code v-if="collector.full_sync_cron">{{ collector.full_sync_cron }}</code>
+            <code v-if="collector.full_sync_cron">{{
+              collector.full_sync_cron
+            }}</code>
             <span v-else class="text-muted">未配置</span>
           </span>
         </div>
         <div class="info-item">
           <span class="info-label">增量同步</span>
           <span class="info-value">
-            <code v-if="collector.incremental_sync_cron">{{ collector.incremental_sync_cron }}</code>
+            <code v-if="collector.incremental_sync_cron">{{
+              collector.incremental_sync_cron
+            }}</code>
             <span v-else class="text-muted">未配置</span>
           </span>
         </div>
@@ -78,23 +75,14 @@
               <a-doption @click="handleSync('incremental')">
                 增量采集
               </a-doption>
-              <a-doption @click="handleSync('full')">
-                全量采集
-              </a-doption>
+              <a-doption @click="handleSync('full')"> 全量采集 </a-doption>
             </template>
           </a-dropdown>
-          <a-button
-            size="small"
-            @click="handleDetail"
-          >
+          <a-button size="small" @click="handleDetail">
             <template #icon><icon-file /></template>
             详情
           </a-button>
-          <a-button
-            size="small"
-            @click="handleConfig"
-            :disabled="!allowConfig"
-          >
+          <a-button size="small" @click="handleConfig" :disabled="!allowConfig">
             <template #icon><icon-settings /></template>
             配置
           </a-button>
@@ -105,67 +93,75 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { useRouter } from 'vue-router'
-import { Message } from '@arco-design/web-vue'
+import { computed, ref } from "vue";
+import { useRouter } from "vue-router";
+import { Message } from "@arco-design/web-vue";
 import {
   IconThunderbolt,
   IconFile,
   IconSettings,
-} from '@arco-design/web-vue/es/icon'
-import CollectorStatusBadge from './CollectorStatusBadge.vue'
-import type { CollectorInfo } from '@/api/collector'
+} from "@arco-design/web-vue/es/icon";
+import CollectorStatusBadge from "./CollectorStatusBadge.vue";
+import type { CollectorInfo } from "@/api/collector";
 
-const props = withDefaults(defineProps<{
-  collector: CollectorInfo
-  loading?: boolean
-  allowConfig?: boolean
-}>(), {
-  loading: false,
-  allowConfig: false,
-})
+const props = withDefaults(
+  defineProps<{
+    collector: CollectorInfo;
+    loading?: boolean;
+    allowConfig?: boolean;
+  }>(),
+  {
+    loading: false,
+    allowConfig: false,
+  },
+);
 
 const emit = defineEmits<{
-  sync: [source: string, syncType: 'incremental' | 'full']
-  config: [source: string]
-}>()
+  sync: [source: string, syncType: "incremental" | "full"];
+  config: [source: string];
+}>();
 
-const router = useRouter()
-const syncing = ref<'incremental' | 'full' | null>(null)
+const router = useRouter();
+const syncing = ref<"incremental" | "full" | null>(null);
 
 const sourceLabel = computed(() => {
   switch (props.collector.name) {
-    case 'zhihu': return '知乎'
-    case 'wx': return '微信公众号'
-    default: return props.collector.name
+    case "zhihu":
+      return "知乎";
+    case "wx":
+      return "微信公众号";
+    default:
+      return props.collector.name;
   }
-})
+});
 
 const formatTime = (timeStr: string | undefined | null): string => {
-  if (!timeStr) return '未知'
+  if (!timeStr) return "未知";
   try {
-    const d = new Date(timeStr)
-    const pad = (n: number) => String(n).padStart(2, '0')
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+    const d = new Date(timeStr);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   } catch {
-    return timeStr
+    return timeStr;
   }
-}
+};
 
-const handleSync = (type: 'incremental' | 'full') => {
-  syncing.value = type
-  emit('sync', props.collector.name, type)
+const handleSync = (type: "incremental" | "full") => {
+  syncing.value = type;
+  emit("sync", props.collector.name, type);
   // Reset syncing after a timeout so the UI isn't stuck
-  setTimeout(() => { syncing.value = null }, 3000)
-}
+  setTimeout(() => {
+    syncing.value = null;
+  }, 3000);
+};
 
 const handleDetail = () => {
-  router.push(`/collectors/${props.collector.name}`)
-}
+  router.push(`/collectors/${props.collector.name}`);
+};
 
 const handleConfig = () => {
-  emit('config', props.collector.name)
-}
+  emit("config", props.collector.name);
+};
 </script>
 
 <style scoped>
