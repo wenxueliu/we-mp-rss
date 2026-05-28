@@ -31,6 +31,12 @@
           </template>
           <span class="nav-text">内容源</span>
         </a-menu-item>
+        <a-menu-item key="/collectors" class="nav-item">
+          <template #icon>
+            <icon-sync />
+          </template>
+          <span class="nav-text">采集管理</span>
+        </a-menu-item>
         <a-menu-item key="/wechat-status" class="nav-item">
           <template #icon>
             <icon-wechat />

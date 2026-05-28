@@ -16,5 +16,11 @@ from .cascade_node import CascadeNode, CascadeSyncLog
 from .cascade_task_allocation import CascadeTaskAllocation
 # 导入过滤规则模型
 from .filter_rule import FilterRule
+# 导入采集元数据模型
+from .collector_metadata import CollectorSyncMetadata
+# 导入知乎文章模型
+from .zhihu_article import ZhihuArticle
+# 导入知乎关注用户模型
+from .zhihu_following import ZhihuFollowing
 # 导入基础模型
 from .base import *

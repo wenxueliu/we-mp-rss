@@ -1,0 +1,56 @@
+# ruff configuration for we-mp-rss
+# Extends the built-in Python checker with stricter project-specific rules
+
+target-version = "py310"
+line-length = 120
+
+[lint]
+select = [
+    # pyflakes / pycodestyle (already in checker severity_map)
+    "E", "F", "W",
+    # isort
+    "I",
+    # flake8-bugbear — common bugs
+    "B",
+    # flake8-comprehensions — list/dict/set comprehension improvements
+    "C4",
+    # flake8-simplify — code simplifications
+    "SIM",
+    # pyupgrade — modern Python syntax
+    "UP",
+    # flake8-print — no print() left in production
+    "T20",
+    # flake8-pie — unnecessary pass/continue/dict keys
+    "PIE",
+    # flake8-return — unnecessary/incorrect return
+    "RET",
+    # flake8-raise — unnecessary/incorrect raise
+    "RSE",
+    # flake8-tidy-imports — banned imports
+    "TID",
+    # flake8-errmsg — good error messages
+    "EM",
+    # isort
+    "I001",
+]
+
+ignore = [
+    # Allow line length flexibility (checked by formatter)
+    "E501",
+    # Allow assert in scripts
+    "S101",
+]
+
+# flake8-tidy-imports: ban problematic imports
+[lint.flake8-tidy-imports]
+ban-relative-imports = "parents"
+
+# flake8-print: treat print as error (T201=print, T203=pprint)
+[lint.mccabe]
+max-complexity = 15
+
+[format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"

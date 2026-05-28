@@ -26,6 +26,7 @@ from apis.task_queue import router as task_queue_router
 from apis.proxy import router as proxy_router
 from apis.recommend import router as recommend_router
 from apis.search import router as search_router
+from apis.collector import router as collector_router
 from views import router as views_router
 import apis
 import os
@@ -107,6 +108,7 @@ api_router.include_router(task_queue_router)
 api_router.include_router(proxy_router)
 api_router.include_router(recommend_router)
 api_router.include_router(search_router)
+api_router.include_router(collector_router)
 
 resource_router = APIRouter(prefix="/static")
 resource_router.include_router(res_router)
