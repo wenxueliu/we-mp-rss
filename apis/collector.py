@@ -1,6 +1,6 @@
 """采集管理 API
 
-提供采集器状态查询、手动触发同步、元数据查询等管理端点。
+提供采集器状态查询、手动触发同步、元数据查询、采集计划 CRUD 等管理端点。
 """
 import logging
 from datetime import datetime, timezone
@@ -11,6 +11,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from apis.base import success_response, error_response
 from core.auth import get_current_user
 from core.database import get_db
+from core.models.schedule import CollectorSchedule
+from core.models.collector_metadata import CollectorSyncMetadata
 from sqlalchemy.orm import Session
 
 from collectors.framework.scheduler import CollectorScheduler
@@ -23,31 +25,46 @@ from collectors.twitter.collector import TwitterCollector
 
 logger = logging.getLogger(__name__)
 
-# 全局调度器实例
+# 全局调度器实例（用于手动触发）
 _scheduler = CollectorScheduler()
-_initialized = False
+_collectors_registered = False
 
 
-def _ensure_initialized():
-    """确保采集器已注册（惰性初始化）"""
-    global _initialized
-    if not _initialized:
-        _scheduler.register_collector(
-            ZhihuCollector(),
-            full_sync_cron="0 3 * * 0",        # 每周日凌晨3点全量
-            incremental_sync_cron="*/30 * * * *",  # 每30分钟增量
-        )
-        _scheduler.register_collector(
-            WxCollector(),
-            full_sync_cron="",
-            incremental_sync_cron="",
-        )
-        _scheduler.register_collector(
-            TwitterCollector(),
-            full_sync_cron="0 3 * * *",            # 每天凌晨3点全量
-            incremental_sync_cron="0 */2 * * *",    # 每2小时增量
-        )
-        _initialized = True
+def _ensure_collectors():
+    """确保采集器已注册到调度器"""
+    global _collectors_registered
+    if not _collectors_registered:
+        # 不再注册硬编码定时配置 — 改由 DB 轮询调度
+        _scheduler.register_collector(ZhihuCollector())
+        _scheduler.register_collector(WxCollector())
+        _scheduler.register_collector(TwitterCollector())
+        _collectors_registered = True
+
+
+def _check_cross_process_lock(db: Session, source: str, timeout_minutes: int = 30) -> bool:
+    """检查跨进程采集锁
+
+    在 collector_sync_metadata 中查找 status=RUNNING 且未超时的记录。
+    如果存在，说明另一个进程（采集器或 API 手动触发）正在采集同一数据源。
+
+    Returns:
+        True 如果锁被占用 (采集器在运行)
+    """
+    now = datetime.now(timezone.utc)
+    running = db.query(CollectorSyncMetadata).filter(
+        CollectorSyncMetadata.source == source,
+        CollectorSyncMetadata.last_status == CollectorStatus.RUNNING.value,
+    ).order_by(CollectorSyncMetadata.started_at.desc()).first()
+
+    if running is None:
+        return False
+
+    started_at = running.started_at
+    if started_at.tzinfo is None:
+        started_at = started_at.replace(tzinfo=timezone.utc)
+
+    elapsed = (now - started_at).total_seconds()
+    return elapsed <= timeout_minutes * 60
 
 
 router = APIRouter(prefix="/collector", tags=["采集管理"])
@@ -58,7 +75,7 @@ async def list_sources(
     current_user: dict = Depends(get_current_user),
 ):
     """列出所有注册的采集源及其状态"""
-    _ensure_initialized()
+    _ensure_collectors()
     collectors = _scheduler.list_collectors()
     return success_response(data=collectors)
 
@@ -69,7 +86,7 @@ async def get_source_status(
     current_user: dict = Depends(get_current_user),
 ):
     """获取单个采集源的当前状态"""
-    _ensure_initialized()
+    _ensure_collectors()
     status_info = _scheduler.get_collector_status(source)
     if status_info is None:
         raise HTTPException(
@@ -90,7 +107,7 @@ async def get_source_metadata(
     current_user: dict = Depends(get_current_user),
 ):
     """查询采集源的同步元数据历史"""
-    _ensure_initialized()
+    _ensure_collectors()
     # 先检查 source 是否存在
     if _scheduler.get_collector_status(source) is None:
         raise HTTPException(
@@ -127,7 +144,7 @@ async def trigger_sync(
     current_user: dict = Depends(get_current_user),
 ):
     """手动触发采集器同步"""
-    _ensure_initialized()
+    _ensure_collectors()
 
     # 校验 sync_type 参数
     try:
@@ -138,6 +155,16 @@ async def trigger_sync(
             detail=error_response(
                 code=40001,
                 message=f"无效的同步类型 '{sync_type}'，仅支持 'incremental' 或 'full'",
+            ),
+        )
+
+    # 跨进程锁检查: 采集器进程可能在运行同一数据源
+    if _check_cross_process_lock(db, source):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=error_response(
+                code=40901,
+                message=f"采集源 '{source}' 正在运行中（可能由采集器进程执行），请等待完成后再试",
             ),
         )
 
@@ -182,3 +209,162 @@ async def trigger_sync(
         "items_total": result.items_total,
         "error_message": result.error_message,
     })
+
+
+# ── 采集计划 CRUD ──
+
+
+@router.get("/schedules")
+async def list_schedules(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """获取所有采集计划列表"""
+    _ensure_collectors()
+    schedules = db.query(CollectorSchedule).order_by(
+        CollectorSchedule.created_at.desc()
+    ).all()
+    return success_response(data=[s.to_dict() for s in schedules])
+
+
+@router.post("/schedules", status_code=status.HTTP_201_CREATED)
+async def create_schedule(
+    source: str = Query(..., description="采集源名称"),
+    sync_type: str = Query(..., description="同步类型: incremental/full"),
+    cron_expr: str = Query(..., description="5 字段 cron 表达式"),
+    enabled: bool = Query(True, description="是否启用"),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """创建采集计划"""
+    _ensure_collectors()
+
+    # 校验采集源
+    if _scheduler.get_collector_status(source) is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=error_response(
+                code=40001,
+                message=f"无效的采集源 '{source}'",
+            ),
+        )
+
+    # 校验同步类型
+    try:
+        SyncType(sync_type)
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=error_response(
+                code=40001,
+                message=f"无效的同步类型 '{sync_type}'，仅支持 'incremental' 或 'full'",
+            ),
+        )
+
+    # 校验 cron 表达式格式
+    parts = cron_expr.strip().split()
+    if len(parts) != 5:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=error_response(
+                code=40001,
+                message="cron 表达式格式错误，需要 5 字段格式（分 时 日 月 周）",
+            ),
+        )
+
+    schedule = CollectorSchedule(
+        source=source,
+        sync_type=sync_type,
+        cron_expr=cron_expr,
+        enabled=enabled,
+    )
+    db.add(schedule)
+    db.commit()
+    db.refresh(schedule)
+
+    return success_response(data=schedule.to_dict())
+
+
+@router.put("/schedules/{schedule_id}")
+async def update_schedule(
+    schedule_id: int,
+    source: Optional[str] = Query(None, description="采集源名称"),
+    sync_type: Optional[str] = Query(None, description="同步类型: incremental/full"),
+    cron_expr: Optional[str] = Query(None, description="5 字段 cron 表达式"),
+    enabled: Optional[bool] = Query(None, description="是否启用"),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """更新采集计划"""
+    _ensure_collectors()
+    schedule = db.query(CollectorSchedule).get(schedule_id)
+    if schedule is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=error_response(
+                code=40401,
+                message="采集计划不存在",
+            ),
+        )
+
+    if source is not None:
+        if _scheduler.get_collector_status(source) is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=error_response(
+                    code=40001,
+                    message=f"无效的采集源 '{source}'",
+                ),
+            )
+        schedule.source = source
+    if sync_type is not None:
+        try:
+            SyncType(sync_type)
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=error_response(
+                    code=40001,
+                    message=f"无效的同步类型 '{sync_type}'",
+                ),
+            )
+        schedule.sync_type = sync_type
+    if cron_expr is not None:
+        parts = cron_expr.strip().split()
+        if len(parts) != 5:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=error_response(
+                    code=40001,
+                    message="cron 表达式格式错误",
+                ),
+            )
+        schedule.cron_expr = cron_expr
+    if enabled is not None:
+        schedule.enabled = enabled
+
+    db.commit()
+    db.refresh(schedule)
+    return success_response(data=schedule.to_dict())
+
+
+@router.delete("/schedules/{schedule_id}")
+async def delete_schedule(
+    schedule_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """删除采集计划"""
+    _ensure_collectors()
+    schedule = db.query(CollectorSchedule).get(schedule_id)
+    if schedule is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=error_response(
+                code=40401,
+                message="采集计划不存在",
+            ),
+        )
+    db.delete(schedule)
+    db.commit()
+    return success_response(data={"message": "deleted"})

@@ -18,9 +18,13 @@ from .cascade_task_allocation import CascadeTaskAllocation
 from .filter_rule import FilterRule
 # 导入采集元数据模型
 from .collector_metadata import CollectorSyncMetadata
+# 导入采集计划模型
+from .schedule import CollectorSchedule
 # 导入知乎文章模型
 from .zhihu_article import ZhihuArticle
 # 导入知乎关注用户模型
 from .zhihu_following import ZhihuFollowing
+# 导入 Twitter 推文模型
+from .tweet import Tweet
 # 导入基础模型
 from .base import *

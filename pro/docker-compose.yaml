@@ -10,4 +10,5 @@ services:
     ports:
       - "25808:8001"
     volumes:
+      # 共享 SQLite DB 文件到宿主机，供本地采集器进程访问
       - ./data:/app/data

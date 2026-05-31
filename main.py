@@ -1,3 +1,4 @@
+import sys
 import uvicorn
 from core.config import cfg
 if cfg.get("redis.server.enabled", False):
@@ -5,17 +6,57 @@ if cfg.get("redis.server.enabled", False):
         run_redis_server(config_path="config.yaml")
 from core.print import print_warning, print_info, print_success
 import threading
-from driver.auth import start_auth_service   
+from driver.auth import start_auth_service
 import os
 
+
+def run_collector():
+    """采集器 CLI 入口 — 启动 DB 轮询调度
+
+    用法: python3 main.py collector [--poll-interval 60]
+    """
+    import argparse
+    from core.database import DB
+    from collectors.framework.poller import start_polling
+    from collectors.zhihu.collector import ZhihuCollector
+    from collectors.twitter.collector import TwitterCollector
+    from collectors.wx.collector import WxCollector
+
+    parser = argparse.ArgumentParser(description="shiji 采集器进程")
+    parser.add_argument(
+        "--poll-interval",
+        type=int,
+        default=60,
+        help="DB 轮询间隔（秒），默认 60",
+    )
+    args = parser.parse_args()
+
+    print_info(f"采集器进程启动 — 轮询间隔: {args.poll_interval}s")
+
+    # 注册所有采集器
+    collector_map = {
+        "zhihu": ZhihuCollector(),
+        "twitter": TwitterCollector(),
+        "wx": WxCollector(),
+    }
+    print_info("已注册采集器: %s", ", ".join(collector_map.keys()))
+
+    # 启动 DB 轮询
+    start_polling(
+        session_factory=DB.get_session,
+        collector_map=collector_map,
+        poll_interval=args.poll_interval,
+    )
+
+
 if __name__ == '__main__':
-    print("环境变量:")
-    for k,v in os.environ.items():
-        print(f"{k}={v}")
-    if cfg.args.init=="True":
-        import init_sys as init
-        init.init()
-    start_auth_service()
+    # 子命令路由: python3 main.py collector [--poll-interval 60]
+    if len(sys.argv) > 1 and sys.argv[1] == "collector":
+        # 移除 'collector' 参数，让 argparse 只处理 --poll-interval
+        sys.argv.pop(1)
+        run_collector()
+        sys.exit(0)
+
     # 启动级联同步服务（如果配置为子节点）
     cascade_service_started = False
     if cfg.get("cascade.enabled", False) and cfg.get("cascade.node_type") == "child":

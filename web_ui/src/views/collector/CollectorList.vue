@@ -63,7 +63,7 @@
     </div>
 
     <!-- 空状态 -->
-    <a-empty v-else-if="!filteredCollectors.length" description="暂无采集器">
+    <a-empty v-else-if="!hasCollectors" description="暂无采集器">
       <template #image>
         <icon-storage />
       </template>
@@ -179,6 +179,10 @@ const filteredCollectors = computed(() => {
     default:
       return collectors.value;
   }
+});
+
+const hasCollectors = computed(() => {
+  return Object.keys(filteredCollectors.value).length > 0;
 });
 
 const fetchCollectors = async () => {

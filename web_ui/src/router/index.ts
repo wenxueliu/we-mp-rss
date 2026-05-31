@@ -274,6 +274,15 @@ const routes = [
           permissions: ["admin"],
         },
       },
+      {
+        path: "scheduler",
+        name: "ScheduleList",
+        component: () => import("@/views/scheduler/ScheduleList.vue"),
+        meta: {
+          requiresAuth: true,
+          permissions: ["admin"],
+        },
+      },
     ],
   },
   {

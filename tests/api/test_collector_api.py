@@ -17,7 +17,7 @@ class TestCollectorAPI:
         """One-time setup: mock scheduler before web import"""
         cls._scheduler_patch = patch("apis.collector._scheduler")
         cls.mock_scheduler = cls._scheduler_patch.start()
-        patch("apis.collector._initialized", True).start()
+        patch("apis.collector._collectors_registered", True).start()
 
     @classmethod
     def teardown_class(cls):
@@ -28,7 +28,13 @@ class TestCollectorAPI:
 
         app.dependency_overrides.clear()
         self._auth_override = lambda: {"username": "testuser"}
-        self._db_override = lambda: MagicMock()
+
+        def _make_db():
+            db = MagicMock()
+            # 跨进程锁检查: query().filter().order_by().first() → None (未在运行)
+            db.query.return_value.filter.return_value.order_by.return_value.first.return_value = None
+            return db
+        self._db_override = _make_db
 
         from apis.collector import get_current_user
         from core.database import get_db

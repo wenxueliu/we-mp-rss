@@ -85,13 +85,17 @@ def e2e_env(mock_adapter):
 
     # Patch apis.collector 模块级变量
     with (patch("apis.collector._scheduler", scheduler),
-          patch("apis.collector._initialized", True)):
+          patch("apis.collector._collectors_registered", True)):
         from web import app
         from apis.collector import get_current_user
         from core.database import get_db
 
         app.dependency_overrides[get_current_user] = lambda: {"username": "testuser", "role": "admin"}
-        app.dependency_overrides[get_db] = lambda: MagicMock()
+        def _make_db():
+            db = MagicMock()
+            db.query.return_value.filter.return_value.order_by.return_value.first.return_value = None
+            return db
+        app.dependency_overrides[get_db] = _make_db
 
         client = TestClient(app)
 
