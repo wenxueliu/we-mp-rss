@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 
 from apis.base import success_response, error_response
 from core.auth import get_current_user
@@ -229,10 +229,10 @@ async def list_schedules(
 
 @router.post("/schedules", status_code=status.HTTP_201_CREATED)
 async def create_schedule(
-    source: str = Query(..., description="采集源名称"),
-    sync_type: str = Query(..., description="同步类型: incremental/full"),
-    cron_expr: str = Query(..., description="5 字段 cron 表达式"),
-    enabled: bool = Query(True, description="是否启用"),
+    source: str = Body(..., description="采集源名称"),
+    sync_type: str = Body(..., description="同步类型: incremental/full"),
+    cron_expr: str = Body(..., description="5 字段 cron 表达式"),
+    enabled: bool = Body(True, description="是否启用"),
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
@@ -288,10 +288,10 @@ async def create_schedule(
 @router.put("/schedules/{schedule_id}")
 async def update_schedule(
     schedule_id: int,
-    source: Optional[str] = Query(None, description="采集源名称"),
-    sync_type: Optional[str] = Query(None, description="同步类型: incremental/full"),
-    cron_expr: Optional[str] = Query(None, description="5 字段 cron 表达式"),
-    enabled: Optional[bool] = Query(None, description="是否启用"),
+    source: Optional[str] = Body(None, description="采集源名称"),
+    sync_type: Optional[str] = Body(None, description="同步类型: incremental/full"),
+    cron_expr: Optional[str] = Body(None, description="5 字段 cron 表达式"),
+    enabled: Optional[bool] = Body(None, description="是否启用"),
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
