@@ -19,6 +19,7 @@ from collectors.framework.base import SyncResult
 from collectors.framework.metadata import CollectorMetadataRepo
 from collectors.zhihu.collector import ZhihuCollector
 from collectors.wx.collector import WxCollector
+from collectors.twitter.collector import TwitterCollector
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,11 @@ def _ensure_initialized():
             WxCollector(),
             full_sync_cron="",
             incremental_sync_cron="",
+        )
+        _scheduler.register_collector(
+            TwitterCollector(),
+            full_sync_cron="0 3 * * *",            # 每天凌晨3点全量
+            incremental_sync_cron="0 */2 * * *",    # 每2小时增量
         )
         _initialized = True
 
