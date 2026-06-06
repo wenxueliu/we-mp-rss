@@ -23,6 +23,7 @@ from collectors.framework.metadata import CollectorMetadataRepo
 from collectors.zhihu.collector import ZhihuCollector
 from collectors.wx.collector import WxCollector
 from collectors.twitter.collector import TwitterCollector
+from collectors.bilibili.collector import BilibiliFavoriteCollector
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,12 @@ def _ensure_collectors(db: Session):
                     full_sync_cron=crons.get("full", ""),
                     incremental_sync_cron=crons.get("incremental", ""),
                 )
+            elif source == "bilibili":
+                _scheduler.register_collector(
+                    BilibiliFavoriteCollector(),
+                    full_sync_cron=crons.get("full", ""),
+                    incremental_sync_cron=crons.get("incremental", ""),
+                )
 
         # 注册尚未配置 cron 的采集器（避免遗漏）
         registered_sources = set(cron_by_source.keys())
@@ -76,6 +83,8 @@ def _ensure_collectors(db: Session):
             _scheduler.register_collector(WxCollector())
         if "twitter" not in registered_sources:
             _scheduler.register_collector(TwitterCollector())
+        if "bilibili" not in registered_sources:
+            _scheduler.register_collector(BilibiliFavoriteCollector())
 
         _collectors_registered = True
 

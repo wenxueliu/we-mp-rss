@@ -101,6 +101,7 @@
             <a-option value="zhihu">知乎</a-option>
             <a-option value="twitter">Twitter</a-option>
             <a-option value="wx">微信</a-option>
+            <a-option value="bilibili">B站</a-option>
           </a-select>
         </a-form-item>
         <a-form-item

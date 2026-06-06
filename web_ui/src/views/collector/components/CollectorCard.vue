@@ -86,6 +86,8 @@ const sourceLabel = computed(() => {
       return "知乎";
     case "wx":
       return "微信公众号";
+    case "bilibili":
+      return "B站收藏夹";
     default:
       return props.collector.name;
   }
