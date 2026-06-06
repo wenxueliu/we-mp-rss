@@ -89,12 +89,11 @@ const loadConfig = async () => {
     // 重置
     fullScheduleId = null;
     incScheduleId = null;
-    form.enabled = true;
+    form.enabled = false;
     form.fullSyncCron = "";
     form.incrementalSyncCron = "";
 
     // 检查是否有任何 schedule 是启用的
-    // form.enabled 应追踪"是否有至少一个 schedule 启用"
     let anyEnabled = false;
     for (const s of sourceSchedules) {
       if (s.sync_type === "full") {
@@ -108,7 +107,7 @@ const loadConfig = async () => {
         anyEnabled = true;
       }
     }
-    // 只有当至少有一个 schedule 是启用的时候，form.enabled 才为 true
+    // 根据实际配置状态设置启用采集开关
     form.enabled = anyEnabled;
   } catch (err: any) {
     Message.error(err || "加载配置失败");
