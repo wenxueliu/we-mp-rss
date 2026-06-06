@@ -1,0 +1,180 @@
+site: zhihu
+name: activities
+description: 获取知乎用户的动态列表
+domain: www.zhihu.com
+strategy: cookie
+browser: true
+
+args:
+  user_token:
+    type: str
+    positional: true
+    required: true
+    description: 用户 token（个人主页 URL 中的标识，如 liu-wen-xue）
+  limit:
+    type: int
+    default: 20
+    description: 每页数量
+  after_id:
+    type: int
+    default: 0
+    description: 翻页游标（上一页最后一条动态的 ID）
+  all:
+    type: bool
+    default: false
+    description: 是否获取全部动态（设为 true 时自动遍历所有分页）
+
+columns: [id, type, title, url, excerpt, voteup_count, comment_count, created_time, _cursor, _is_end]
+
+pipeline:
+  - navigate: https://www.zhihu.com
+  - evaluate: |
+      (async () => {
+        const userToken = ${{ args.user_token | json }};
+        const limit = ${{ args.limit }};
+        let afterId = ${{ args.after_id }};
+        const fetchAll = ${{ args.all }};
+
+        const PAGE_SIZE = 20;
+        const maxResults = fetchAll ? 99999 : limit;
+        let allData = [];
+        let isEnd = false;
+        let nextCursor = null;
+
+        //尝试主活动 API
+        const fetchActivities = async () => {
+          const reqLimit = fetchAll ? PAGE_SIZE : Math.min(maxResults, PAGE_SIZE);
+          const url = afterId
+            ? `https://www.zhihu.com/api/v4/members/${userToken}/activities?limit=${reqLimit}&after_id=${afterId}`
+            : `https://www.zhihu.com/api/v4/members/${userToken}/activities?limit=${reqLimit}`;
+
+          const res = await fetch(url, { credentials: 'include' });
+          const text = await res.text();
+          try {
+            return JSON.parse(text.replace(/("id"\s*:\s*)(\d{16,})/g, '$1"$2"'));
+          } catch (e) {
+            return null;
+          }
+        };
+
+        let data = await fetchActivities();
+        if (!data || !data.data || data.data.length === 0) {
+          // 备用：尝试 creators API
+          const backupUrl = `https://www.zhihu.com/api/v4/creators/extra_card?token=${userToken}`;
+          const res = await fetch(backupUrl, { credentials: 'include' });
+          const text = await res.text();
+          try {
+            const backupData = JSON.parse(text);
+            if (backupData.activities && backupData.activities.length > 0) {
+              data = { data: backupData.activities, paging: { is_end: true } };
+            }
+          } catch (e) {
+            // ignore
+          }
+        }
+
+        if (!data || !data.data || data.data.length === 0) {
+          return allData;
+        }
+
+        for (const item of data.data) {
+          // 判断数据来源：creators API 有 name 字段，主 API 有 verb 字段
+          const isCreatorFormat = item.name !== undefined;
+          let id, title, url, excerpt, voteup_count, comment_count, created_time, actType;
+
+          if (isCreatorFormat) {
+            // creators/extra_card API 格式
+            id = item.token || item.id || '';
+            title = item.name || '';
+            url = item.url || '';
+            excerpt = item.entrance_word || item.resource_name || '';
+            voteup_count = 0;
+            comment_count = 0;
+            actType = item.resource_name || 'creator_activity';
+            created_time = item.created_at ? new Date(item.created_at * 1000).toISOString() : '';
+          } else {
+            // 主 activities API 格式
+            actType = item.verb || 'unknown';
+            const target = item.target || {};
+
+            if (actType === 'ANSWER_CREATED') {
+              id = target.id || item.id;
+              title = target.question?.title || '';
+              url = target.url || `https://www.zhihu.com/answer/${id}`;
+              excerpt = (target.excerpt || '').replace(/<[^>]+>/g, '');
+              voteup_count = target.voteup_count || 0;
+              comment_count = target.comment_count || 0;
+              created_time = target.created_time ? new Date(target.created_time * 1000).toISOString() : '';
+            } else if (actType === 'QUESTION_CREATED') {
+              id = target.id || item.id;
+              title = target.title || '';
+              url = target.url || `https://www.zhihu.com/question/${id}`;
+              excerpt = (target.excerpt || '').replace(/<[^>]+>/g, '');
+              voteup_count = 0;
+              comment_count = target.comment_count || 0;
+              created_time = target.created_time ? new Date(target.created_time * 1000).toISOString() : '';
+            } else if (actType === 'ARTICLE_CREATED' || actType === 'MEME_ARTICLE_CREATED') {
+              id = target.id || item.id;
+              title = target.title || '';
+              url = target.url || `https://zhuanlan.zhihu.com/p/${id}`;
+              excerpt = (target.excerpt || '').replace(/<[^>]+>/g, '');
+              voteup_count = target.voteup_count || 0;
+              comment_count = target.comment_count || 0;
+              created_time = target.created ? new Date(target.created * 1000).toISOString() : '';
+            } else if (actType === 'PIN_CREATED') {
+              id = target.id || item.id;
+              title = '';
+              url = target.url || '';
+              excerpt = (target.content || '').replace(/<[^>]+>/g, '');
+              voteup_count = target.like_count || 0;
+              comment_count = target.comment_count || 0;
+              created_time = target.created_time ? new Date(target.created_time * 1000).toISOString() : '';
+            } else {
+              id = item.id || target.id || '';
+              title = target.title || target.question?.title || '';
+              url = target.url || '';
+              excerpt = (target.excerpt || target.content || '').replace(/<[^>]+>/g, '');
+              voteup_count = target.voteup_count || target.like_count || 0;
+              comment_count = target.comment_count || 0;
+              created_time = item.created_at ? new Date(item.created_at * 1000).toISOString() : '';
+            }
+          }
+
+          allData.push({
+            id: String(id),
+            type: actType,
+            title: String(title),
+            url: String(url),
+            excerpt: String(excerpt).substring(0, 300),
+            voteup_count: voteup_count,
+            comment_count: comment_count,
+            created_time: created_time,
+          });
+
+          afterId = item.id || afterId;
+        }
+
+        isEnd = data.paging?.is_end !== false;
+        if (!isEnd && afterId) {
+          nextCursor = String(afterId);
+        }
+
+        if (allData.length > 0) {
+          allData[allData.length - 1]._cursor = nextCursor;
+          allData[allData.length - 1]._is_end = isEnd;
+        }
+
+        return allData;
+      })()
+  - map:
+      id: '${{ item.id }}'
+      type: '${{ item.type }}'
+      title: '${{ item.title | truncate(100) }}'
+      url: '${{ item.url | default("") }}'
+      excerpt: '${{ item.excerpt | truncate(200) | default("") }}'
+      voteup_count: '${{ item.voteup_count | default(0) }}'
+      comment_count: '${{ item.comment_count | default(0) }}'
+      created_time: '${{ item.created_time | default("") }}'
+      _cursor: '${{ item._cursor | default("") }}'
+      _is_end: '${{ item._is_end | default(true) }}'
+  - limit: '${{ args.all ? 99999 : args.limit }}'

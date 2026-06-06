@@ -185,3 +185,48 @@ class ZhihuCollector(BaseCollector):
                 cursor=next_offset,
                 items_total=data.get("total", len(articles)),
             )
+
+    def fetch_activities(
+        self,
+        user_token: str,
+        cursor: Optional[str] = None,
+        limit: int = 20,
+    ) -> tuple[list[dict], SyncResult]:
+        """获取用户的动态（支持游标分页）"""
+        args = ["zhihu", "activities", user_token, "-f", "json", "--limit", str(limit)]
+        if cursor:
+            args.extend(["--after_id", str(cursor)])
+        data = self._run_autocli(args)
+        if not data or not isinstance(data, list):
+            return [], SyncResult(status=CollectorStatus.ERROR, error_message="autocli 调用失败")
+
+        if len(data) == 0:
+            return [], SyncResult(status=CollectorStatus.NO_MORE)
+
+        # Read cursor from last item's _cursor field
+        last_item = data[-1]
+        next_cursor = last_item.get("_cursor")
+        is_end = last_item.get("_is_end", True)
+
+        # Remove internal pagination fields from items
+        activities = [
+            {
+                "id": item.get("id", ""),
+                "type": item.get("type", "unknown"),
+                "title": item.get("title", ""),
+                "url": item.get("url", ""),
+                "excerpt": item.get("excerpt", ""),
+                "voteup_count": item.get("voteup_count", 0),
+                "comment_count": item.get("comment_count", 0),
+                "created_at": item.get("created_time", ""),
+            }
+            for item in data
+        ]
+
+        if is_end:
+            return activities, SyncResult(status=CollectorStatus.NO_MORE)
+        else:
+            return activities, SyncResult(
+                status=CollectorStatus.SUCCESS,
+                cursor=next_cursor,
+            )
