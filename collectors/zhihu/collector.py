@@ -2,12 +2,23 @@
 import json
 import logging
 import subprocess
+from datetime import datetime, timezone
 from typing import Optional
+
+from sqlalchemy.exc import IntegrityError
 
 from collectors.framework.base import BaseCollector, SyncResult
 from collectors.framework.enums import SyncType, CollectorStatus
+from core.models.zhihu_activity import ZhihuActivity
+from core.models.zhihu_following import ZhihuFollowing
+from core.database import DB
+from core.config import cfg
 
 logger = logging.getLogger(__name__)
+
+INCREMENTAL_LIMIT = 50
+FULL_LIMIT = 1000
+PAGE_SIZE = 50
 
 
 class ZhihuCollector(BaseCollector):
@@ -31,19 +42,42 @@ class ZhihuCollector(BaseCollector):
             if result.returncode != 0:
                 logger.error("autocli failed: %s", result.stderr)
                 return {}
-            #解析 JSON 输出
-            lines = result.stdout.strip().split("\n")
-            for line in lines:
-                if line.startswith("{") or line.startswith("["):
-                    return json.loads(line)
-            return {}
+            output = result.stdout.strip()
+            if not output:
+                return {}
+            try:
+                return json.loads(output)
+            except json.JSONDecodeError:
+                # 尝试在输出中查找 JSON
+                lines = output.split("\n")
+                for line in lines:
+                    line = line.strip()
+                    if line.startswith("{") or line.startswith("["):
+                        try:
+                            return json.loads(line)
+                        except:
+                            continue
+                logger.error("Failed to parse JSON from output: %s", output[:200])
+                return {}
         except Exception as e:
             logger.error("Failed to run %s: %s", cmd, e)
             return {}
 
-    def fetch_followings(self) -> list[dict]:
-        """返回当前关注的所有知乎用户"""
-        data = self._run_autocli(["zhihu", "following", "--all", "true", "-f", "json"])
+    def fetch_followings(self, user_token: Optional[str] = None) -> list[dict]:
+        """返回当前关注的所有知乎用户
+
+        Args:
+            user_token: 当前用户的 token（如果为 None，从配置或数据库获取）
+        """
+        if not user_token:
+            db = DB.get_session()
+            user_token = self._get_current_user_token(db)
+            db.close()
+        if not user_token:
+            logger.error("未设置 user_token，无法获取关注列表")
+            return []
+
+        data = self._run_autocli(["zhihu", "following", user_token, "--all", "true", "-f", "json"])
         if isinstance(data, list):
             return [
                 {
@@ -230,3 +264,189 @@ class ZhihuCollector(BaseCollector):
                 status=CollectorStatus.SUCCESS,
                 cursor=next_cursor,
             )
+
+    def sync(self, sync_type: SyncType) -> SyncResult:
+        """采集入口：遍历关注用户 → 逐用户采集动态 → 停止判断
+
+        Args:
+            sync_type: FULL（全量/最多1000条每用户）或 INCREMENTAL（增量/最多50条每用户）
+
+        Returns:
+            SyncResult: 采集结果
+        """
+        limit = INCREMENTAL_LIMIT if sync_type == SyncType.INCREMENTAL else FULL_LIMIT
+        total_fetched = 0
+        new_count = 0
+        last_status = CollectorStatus.SUCCESS
+        last_error: Optional[str] = None
+
+        db = DB.get_session()
+
+        # 获取当前登录用户的 token（从数据库查询或配置）
+        current_user = self._get_current_user_token(db)
+        if not current_user:
+            logger.warning("未配置知乎当前用户 token，跳过采集")
+            db.close()
+            return SyncResult(status=CollectorStatus.ERROR, error_message="未配置当前用户 token")
+
+        # 获取关注列表
+        followings = self.fetch_followings(user_token=current_user)
+        if not followings:
+            logger.info("关注列表为空，跳过采集")
+            db.close()
+            return SyncResult(status=CollectorStatus.NO_MORE, items_fetched=0)
+
+        logger.info("开始采集 %d 个用户的动态，模式=%s，限制=%d/用户",
+                   len(followings), sync_type.value, limit)
+
+        for user in followings:
+            user_token = user.get("url_token", "")
+            if not user_token:
+                continue
+
+            user_activities, stopped = self._fetch_user_activities_with_limit(
+                db, current_user, user_token, limit, sync_type
+            )
+
+            new_count += len(user_activities)
+
+            if stopped:
+                logger.info("用户 %s 遇到重复，%s 模式停止",
+                           user_token, sync_type.value)
+                # 增量模式遇重复停止，全量模式继续
+                if sync_type == SyncType.INCREMENTAL:
+                    last_status = CollectorStatus.DUPLICATE
+                    break
+
+        db.close()
+        return SyncResult(
+            status=last_status,
+            items_fetched=new_count,
+            error_message=last_error,
+        )
+
+    def _get_current_user_token(self, db) -> Optional[str]:
+        """获取当前登录用户的 token"""
+        #优先从配置读取（路径：timer_framework.platforms.zhihu.owner_token）
+        token = cfg.get("timer_framework.platforms.zhihu.owner_token", "")
+        if token:
+            return token
+        # 备用：从 zhihu_followings 表查询已保存的关注关系
+        record = db.query(ZhihuFollowing).first()
+        if record:
+            return record.owner_token
+        return None
+
+    def _fetch_user_activities_with_limit(
+        self,
+        db,
+        current_user: str,
+        user_token: str,
+        limit: int,
+        sync_type: SyncType,
+    ) -> tuple[list[dict], bool]:
+        """获取单个用户的动态，支持限制和重复检测
+
+        Returns:
+            (activities, stopped_by_duplicate)
+        """
+        all_activities: list[dict] = []
+        seen_ids: set[str] = set()
+        cursor: Optional[str] = None
+        stopped_by_duplicate = False
+
+        while len(all_activities) < limit:
+            activities, sync_result = self.fetch_activities(user_token, cursor=cursor, limit=PAGE_SIZE)
+
+            if not activities:
+                break
+
+            for item in activities:
+                item_id = item.get("id", "")
+                if item_id and item_id in seen_ids:
+                    if sync_type == SyncType.INCREMENTAL:
+                        logger.debug("用户 %s遇到重复 ID=%s，停止", user_token, item_id)
+                        stopped_by_duplicate = True
+                        return all_activities[:limit], stopped_by_duplicate
+                    else:
+                        logger.debug("用户 %s 重复 ID=%s，跳过", user_token, item_id)
+                        continue
+
+                if item_id:
+                    seen_ids.add(item_id)
+
+                # 保存到数据库
+                saved = self._save_activity(db, current_user, user_token, item)
+                if saved:
+                    all_activities.append(item)
+
+                if len(all_activities) >= limit:
+                    break
+
+            if sync_result.status == CollectorStatus.NO_MORE or not sync_result.cursor:
+                break
+
+            cursor = sync_result.cursor
+
+        return all_activities[:limit], stopped_by_duplicate
+
+    def _save_activity(
+        self,
+        db,
+        current_user: str,
+        user_token: str,
+        activity_data: dict,
+    ) -> bool:
+        """保存单条动态到数据库
+
+        Returns:
+            True=成功写入, False=跳过（已存在或写入失败）
+        """
+        activity_id = activity_data.get("id", "")
+        if not activity_id:
+            return False
+
+        # URL 去重
+        url = activity_data.get("url", "").strip()
+        if url:
+            exists = db.query(
+                db.query(ZhihuActivity)
+                .filter(ZhihuActivity.url == url)
+                .exists()
+            ).scalar()
+            if exists:
+                return False
+
+        # 解析创建时间
+        created_time = None
+        ts = activity_data.get("created_at", "")
+        if ts:
+            try:
+                created_time = datetime.fromisoformat(ts.replace('Z', '+00:00'))
+            except ValueError:
+                pass
+
+        record = ZhihuActivity(
+            id=activity_id,
+            user_token=user_token,
+            owner_token=current_user,
+            activity_type=activity_data.get("type", ""),
+            title=activity_data.get("title", ""),
+            url=url,
+            excerpt=activity_data.get("excerpt", ""),
+            voteup_count=activity_data.get("voteup_count", 0),
+            comment_count=activity_data.get("comment_count", 0),
+            created_time=created_time,
+            created_at=datetime.now(timezone.utc),
+        )
+        db.add(record)
+        try:
+            db.commit()
+            return True
+        except IntegrityError:
+            db.rollback()
+            return False
+        except Exception as e:
+            db.rollback()
+            logger.error("保存动态失败: %s", e)
+            return False
