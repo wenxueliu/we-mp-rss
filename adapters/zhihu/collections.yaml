@@ -1,0 +1,94 @@
+site: zhihu
+name: collections
+description: 获取用户的所有收藏夹列表
+domain: www.zhihu.com
+strategy: cookie
+browser: true
+
+args:
+  user_token:
+    type: str
+    positional: true
+    required: true
+    description: 用户 token（个人主页 URL 中的标识，如 liu-wen-xue）
+  limit:
+    type: int
+    default: 20
+    description: 每页数量
+  offset:
+    type: int
+    default: 0
+    description: 偏移量
+  all:
+    type: bool
+    default: false
+    description: 是否获取全部收藏夹（设为 true 时自动遍历所有分页）
+
+columns: [id, title, description, item_count, follower_count, created_time, updated_time, _cursor, _is_end]
+
+pipeline:
+  - navigate: https://www.zhihu.com
+  - evaluate: |
+      (async () => {
+        const userToken = ${{ args.user_token | json }};
+        const limit = ${{ args.limit }};
+        const offset = ${{ args.offset }};
+        const fetchAll = ${{ args.all }};
+
+        const PAGE_SIZE = 20;
+        const maxResults = fetchAll ? 99999 : limit;
+        let allData = [];
+        let currentOffset = offset;
+        let isEnd = false;
+        let nextCursor = null;
+
+        while (allData.length < maxResults && !isEnd) {
+          const reqLimit = fetchAll ? PAGE_SIZE : Math.min(maxResults, PAGE_SIZE);
+          const url = `https://www.zhihu.com/api/v4/people/${userToken}/collections?include=data%5B*%5D.updated_time%2Canswer_count%2Cfollower_count%2Ccreator%2Cdescription%2Cis_following%2Ccomment_count%2Ccreated_time%3Bdata%5B*%5D.creator.kvip_info%3Bdata%5B*%5D.creator.vip_info&offset=${currentOffset}&limit=${reqLimit}`;
+          const res = await fetch(url, { credentials: 'include' });
+          const text = await res.text();
+          const data = JSON.parse(text.replace(/("id"\s*:\s*)(\d{16,})/g, '$1"$2"'));
+
+          if (!data.data || data.data.length === 0) break;
+
+          for (const col of data.data) {
+            allData.push({
+              id: col.id,
+              title: col.title || '',
+              description: col.description || '',
+              item_count: col.item_count || 0,
+              follower_count: col.follower_count || 0,
+              created_time: col.created_time ? new Date(col.created_time * 1000).toISOString() : '',
+              updated_time: col.updated_time ? new Date(col.updated_time * 1000).toISOString() : '',
+              url: col.url || `https://www.zhihu.com/collections/${col.id}`,
+            });
+          }
+
+          isEnd = data.paging?.is_end !== false;
+          if (!isEnd) {
+            nextCursor = String(currentOffset + reqLimit);
+          }
+          currentOffset += reqLimit;
+
+          if (!fetchAll) break;
+        }
+
+        // Add cursor and is_end to last item for pagination
+        if (allData.length > 0) {
+          allData[allData.length - 1]._cursor = nextCursor;
+          allData[allData.length - 1]._is_end = isEnd || allData.length === 0;
+        }
+
+        return allData;
+      })()
+  - map:
+      id: '${{ item.id }}'
+      title: '${{ item.title }}'
+      description: '${{ item.description | default("") }}'
+      item_count: '${{ item.item_count | default(0) }}'
+      follower_count: '${{ item.follower_count | default(0) }}'
+      created_time: '${{ item.created_time | default("") }}'
+      updated_time: '${{ item.updated_time | default("") }}'
+      _cursor: '${{ item._cursor | default("") }}'
+      _is_end: '${{ item._is_end | default(true) }}'
+  - limit: '${{ args.all ? 99999 : args.limit }}'

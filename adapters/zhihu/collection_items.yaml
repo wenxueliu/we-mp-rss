@@ -1,0 +1,116 @@
+site: zhihu
+name: collection_items
+description: 获取收藏夹内的所有内容
+domain: www.zhihu.com
+strategy: cookie
+browser: true
+
+args:
+  collection_id:
+    type: str
+    positional: true
+    required: true
+    description: 收藏夹 ID
+  limit:
+    type: int
+    default: 20
+    description: 每页数量
+  offset:
+    type: int
+    default: 0
+    description: 偏移量
+  all:
+    type: bool
+    default: false
+    description: 是否获取全部内容（设为 true 时自动遍历所有分页）
+
+columns: [id, type, title, url, excerpt, voteup_count, comment_count, created_time, _cursor, _is_end]
+
+pipeline:
+  - navigate: https://www.zhihu.com
+  - evaluate: |
+      (async () => {
+        const collectionId = ${{ args.collection_id | json }};
+        const limit = ${{ args.limit }};
+        const offset = ${{ args.offset }};
+        const fetchAll = ${{ args.all }};
+
+        const PAGE_SIZE = 20;
+        const maxResults = fetchAll ? 99999 : limit;
+        let allData = [];
+        let currentOffset = offset;
+        let isEnd = false;
+        let nextCursor = null;
+
+        while (allData.length < maxResults && !isEnd) {
+          const reqLimit = fetchAll ? PAGE_SIZE : Math.min(maxResults, PAGE_SIZE);
+          const url = `https://www.zhihu.com/api/v4/collections/${collectionId}/items?limit=${reqLimit}&offset=${currentOffset}`;
+          const res = await fetch(url, { credentials: 'include' });
+          const text = await res.text();
+          let data;
+          try {
+            data = JSON.parse(text.replace(/("id"\s*:\s*)(\d{16,})/g, '$1"$2"'));
+          } catch (e) {
+            break;
+          }
+
+          if (!data.data || data.data.length === 0) break;
+
+          for (const item of data.data) {
+            const content = item.content || {};
+            const type = content.type || item.type || 'unknown';
+
+            if (type === 'answer') {
+              allData.push({
+                id: content.id || item.id,
+                type: 'answer',
+                title: content.question?.title || '',
+                url: content.url || `https://www.zhihu.com/answer/${content.id}`,
+                excerpt: (content.excerpt || '').replace(/<[^>]+>/g, ''),
+                voteup_count: content.voteup_count || 0,
+                comment_count: content.comment_count || 0,
+                created_time: content.created_time ? new Date(content.created_time * 1000).toISOString() : '',
+              });
+            } else if (type === 'article') {
+              allData.push({
+                id: content.id || item.id,
+                type: 'article',
+                title: content.title || '',
+                url: content.url || `https://zhuanlan.zhihu.com/p/${content.id}`,
+                excerpt: (content.excerpt || '').replace(/<[^>]+>/g, ''),
+                voteup_count: content.voteup_count || 0,
+                comment_count: content.comment_count || 0,
+                created_time: content.created ? new Date(content.created * 1000).toISOString() : '',
+              });
+            }
+          }
+
+          isEnd = data.paging?.is_end !== false;
+          if (!isEnd) {
+            nextCursor = String(currentOffset + reqLimit);
+          }
+          currentOffset += reqLimit;
+
+          if (!fetchAll) break;
+        }
+
+        // Add cursor and is_end to last item for pagination
+        if (allData.length > 0) {
+          allData[allData.length - 1]._cursor = nextCursor;
+          allData[allData.length - 1]._is_end = isEnd || allData.length === 0;
+        }
+
+        return allData;
+      })()
+  - map:
+      id: '${{ item.id }}'
+      type: '${{ item.type }}'
+      title: '${{ item.title | truncate(100) }}'
+      url: '${{ item.url | default("") }}'
+      excerpt: '${{ item.excerpt | truncate(200) | default("") }}'
+      voteup_count: '${{ item.voteup_count | default(0) }}'
+      comment_count: '${{ item.comment_count | default(0) }}'
+      created_time: '${{ item.created_time | default("") }}'
+      _cursor: '${{ item._cursor | default("") }}'
+      _is_end: '${{ item._is_end | default(true) }}'
+  - limit: '${{ args.all ? 99999 : args.limit }}'
