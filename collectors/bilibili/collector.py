@@ -35,6 +35,20 @@ class BilibiliFavoriteCollector(BaseCollector):
 
     source = "bilibili"
 
+    def fetch_followings(self) -> list[dict]:
+        """返回关注的用户列表（B站收藏夹采集器不使用此方法）"""
+        # B站收藏夹采集器不关注用户，直接返回空列表
+        return []
+
+    def fetch_articles(
+        self,
+        user_id: str,
+        cursor: Optional[str] = None,
+        limit: int = 20,
+    ):
+        """获取单个用户的文章列表（B站收藏夹采集器不使用此方法）"""
+        return [], SyncResult(status=CollectorStatus.NO_MORE)
+
     def _run_autocli(self, args: list[str]) -> list[dict]:
         """执行 autocli 命令并解析 JSON 输出"""
         cmd = ["autocli"] + args
