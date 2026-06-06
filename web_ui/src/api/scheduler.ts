@@ -24,9 +24,7 @@ export const createSchedule = (params: {
   cron_expr: string;
   enabled?: boolean;
 }) => {
-  return http.post<CollectorSchedule>("/wx/collector/schedules", null, {
-    params,
-  });
+  return http.post<CollectorSchedule>("/wx/collector/schedules", params);
 };
 
 /** 更新采集计划 */
@@ -39,9 +37,7 @@ export const updateSchedule = (
     enabled?: boolean;
   },
 ) => {
-  return http.put<CollectorSchedule>(`/wx/collector/schedules/${id}`, null, {
-    params,
-  });
+  return http.put<CollectorSchedule>(`/wx/collector/schedules/${id}`, params);
 };
 
 /** 删除采集计划 */
