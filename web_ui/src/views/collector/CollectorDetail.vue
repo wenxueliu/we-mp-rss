@@ -21,82 +21,8 @@
     </a-alert>
 
     <template v-else>
-      <!-- 采集器概要 -->
-      <a-card class="overview-card" :bordered="true">
-        <template #title>
-          <div class="overview-title">
-            <span class="collector-icon">📡</span>
-            <span class="collector-name">{{ source }}</span>
-            <collector-status-badge
-              v-if="statusInfo"
-              :status="statusInfo.status"
-            />
-          </div>
-        </template>
-        <div class="overview-grid">
-          <div class="overview-item">
-            <span class="overview-label">数据源</span>
-            <span class="overview-value">{{ sourceLabel }}</span>
-          </div>
-          <div class="overview-item">
-            <span class="overview-label">全量同步</span>
-            <span class="overview-value">
-              <code v-if="statusInfo?.full_sync_cron">{{
-                statusInfo.full_sync_cron
-              }}</code>
-              <span v-else class="text-muted">未配置</span>
-            </span>
-          </div>
-          <div class="overview-item">
-            <span class="overview-label">增量同步</span>
-            <span class="overview-value">
-              <code v-if="statusInfo?.incremental_sync_cron">{{
-                statusInfo.incremental_sync_cron
-              }}</code>
-              <span v-else class="text-muted">未配置</span>
-            </span>
-          </div>
-          <div class="overview-item">
-            <span class="overview-label">最后同步</span>
-            <span class="overview-value">
-              {{ lastSyncTime }}
-            </span>
-          </div>
-        </div>
-        <div class="overview-actions">
-          <a-button
-            type="primary"
-            size="small"
-            :disabled="statusInfo?.status === 'running'"
-            :loading="syncing"
-            @click="handleSync('incremental')"
-          >
-            <template #icon><icon-thunderbolt /></template>
-            手动采集
-          </a-button>
-          <a-button
-            size="small"
-            :disabled="statusInfo?.status === 'running'"
-            :loading="syncing"
-            @click="handleSync('incremental')"
-          >
-            <template #icon><icon-thunderbolt /></template>
-            增量采集
-          </a-button>
-          <a-button
-            size="small"
-            :disabled="statusInfo?.status === 'running'"
-            :loading="syncing"
-            @click="handleSync('full')"
-          >
-            <template #icon><icon-thunderbolt /></template>
-            全量采集
-          </a-button>
-        </div>
-      </a-card>
-
-      <!-- 元数据表 -->
-      <a-card class="metadata-card" :bordered="true" style="margin-top: 16px">
+      <!-- 采集记录 -->
+      <a-card class="metadata-card" :bordered="true">
         <template #title>
           <div class="metadata-title">
             <span>采集记录</span>
@@ -153,7 +79,7 @@
         </a-table>
       </a-card>
 
-      <!-- 手动采集任务列表 -->
+      <!-- 手动采集任务 -->
       <a-card class="metadata-card" :bordered="true" style="margin-top: 16px">
         <template #title>
           <div class="metadata-title">
@@ -208,16 +134,11 @@ import { useRoute, useRouter } from "vue-router";
 import { Message } from "@arco-design/web-vue";
 import {
   IconLeft,
-  IconThunderbolt,
   IconRefresh,
 } from "@arco-design/web-vue/es/icon";
-import CollectorStatusBadge from "./components/CollectorStatusBadge.vue";
 import {
-  getCollectorStatus,
   queryMetadata,
-  triggerSync,
   listTasks,
-  type CollectorStatus,
   type SyncMetadata,
   type CollectorTaskItem,
 } from "@/api/collector";
@@ -226,13 +147,11 @@ const route = useRoute();
 const router = useRouter();
 const source = computed(() => route.params.source as string);
 
-const statusInfo = ref<CollectorStatus | null>(null);
 const metadata = ref<SyncMetadata[]>([]);
 const tasks = ref<CollectorTaskItem[]>([]);
 const loading = ref(true);
 const metadataLoading = ref(false);
 const tasksLoading = ref(false);
-const syncing = ref(false);
 const error = ref("");
 
 const columns = [
@@ -249,34 +168,6 @@ const taskColumns = [
   { title: "模式", slotName: "sync_type", width: 80 },
   { title: "状态", slotName: "status", width: 100 },
 ];
-
-const sourceLabel = computed(() => {
-  switch (source.value) {
-    case "zhihu":
-      return "知乎";
-    case "wx":
-      return "微信公众号";
-    default:
-      return source.value;
-  }
-});
-
-const lastSyncTime = computed(() => {
-  if (!statusInfo.value?.last_sync?.synced_at) return "暂无";
-  return formatDateTime(statusInfo.value.last_sync.synced_at);
-});
-
-const fetchDetail = async () => {
-  loading.value = true;
-  error.value = "";
-  try {
-    statusInfo.value = await getCollectorStatus(source.value);
-  } catch (err: any) {
-    error.value = err || "加载采集器状态失败";
-  } finally {
-    loading.value = false;
-  }
-};
 
 const fetchMetadata = async () => {
   metadataLoading.value = true;
@@ -297,19 +188,6 @@ const fetchTasks = async () => {
     // 静默失败，不影响主流程
   } finally {
     tasksLoading.value = false;
-  }
-};
-
-const handleSync = async (syncType: "incremental" | "full") => {
-  syncing.value = true;
-  try {
-    const result = await triggerSync(source.value, syncType);
-    Message.success(`采集任务已加入队列（任务 #${result.task_id}），采集器将在下次轮询时执行`);
-    await fetchTasks();
-  } catch (err: any) {
-    Message.error(err || "触发同步失败");
-  } finally {
-    syncing.value = false;
   }
 };
 
@@ -364,7 +242,7 @@ const formatDateTime = (timeStr: string | undefined | null): string => {
 };
 
 onMounted(() => {
-  fetchDetail();
+  loading.value = false;
   fetchMetadata();
   fetchTasks();
 });
@@ -381,74 +259,6 @@ onMounted(() => {
   margin-bottom: 16px;
 }
 
-.overview-card {
-  border-radius: 12px;
-}
-
-.overview-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.collector-icon {
-  font-size: 20px;
-}
-
-.collector-name {
-  font-weight: 600;
-  font-size: 16px;
-}
-
-.overview-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 16px;
-  margin: 8px 0;
-}
-
-.overview-item {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.overview-label {
-  font-size: 12px;
-  color: var(--color-text-3);
-}
-
-.overview-value {
-  font-size: 14px;
-  font-weight: 500;
-}
-
-.overview-value code {
-  font-size: 12px;
-  background: var(--color-fill-2);
-  padding: 2px 6px;
-  border-radius: 4px;
-}
-
-.overview-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 16px;
-  padding-top: 16px;
-  border-top: 1px solid var(--color-border-2);
-}
-
-.text-muted {
-  color: var(--color-text-3);
-  font-style: italic;
-}
-
-.error-text {
-  color: var(--color-danger);
-  font-size: 12px;
-}
-
 .metadata-card {
   border-radius: 12px;
 }
@@ -459,17 +269,8 @@ onMounted(() => {
   gap: 8px;
 }
 
-@media (max-width: 768px) {
-  .overview-grid {
-    grid-template-columns: repeat(2, 1fr);
-  }
-
-  .overview-actions {
-    flex-direction: column;
-  }
-
-  .overview-actions :deep(.arco-btn) {
-    width: 100%;
-  }
+.error-text {
+  color: var(--color-danger);
+  font-size: 12px;
 }
 </style>

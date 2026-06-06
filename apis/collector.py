@@ -31,13 +31,52 @@ _scheduler = CollectorScheduler()
 _collectors_registered = False
 
 
-def _ensure_collectors():
-    """确保采集器已注册到调度器"""
+def _ensure_collectors(db: Session):
+    """确保采集器已注册到调度器（从数据库加载 cron 配置）"""
     global _collectors_registered
     if not _collectors_registered:
-        _scheduler.register_collector(ZhihuCollector())
-        _scheduler.register_collector(WxCollector())
-        _scheduler.register_collector(TwitterCollector())
+        # 从 collector_schedules 表读取已启用的 cron 配置
+        schedules = db.query(CollectorSchedule).filter(
+            CollectorSchedule.enabled == True
+        ).all()
+
+        # 按 source 和 sync_type 组织 cron 配置
+        cron_by_source: dict[str, dict[str, str]] = {}
+        for s in schedules:
+            if s.source not in cron_by_source:
+                cron_by_source[s.source] = {}
+            cron_by_source[s.source][s.sync_type] = s.cron_expr
+
+        # 注册采集器（使用数据库中的配置）
+        for source, crons in cron_by_source.items():
+            if source == "zhihu":
+                _scheduler.register_collector(
+                    ZhihuCollector(),
+                    full_sync_cron=crons.get("full", ""),
+                    incremental_sync_cron=crons.get("incremental", ""),
+                )
+            elif source == "wx":
+                _scheduler.register_collector(
+                    WxCollector(),
+                    full_sync_cron=crons.get("full", ""),
+                    incremental_sync_cron=crons.get("incremental", ""),
+                )
+            elif source == "twitter":
+                _scheduler.register_collector(
+                    TwitterCollector(),
+                    full_sync_cron=crons.get("full", ""),
+                    incremental_sync_cron=crons.get("incremental", ""),
+                )
+
+        # 注册尚未配置 cron 的采集器（避免遗漏）
+        registered_sources = set(cron_by_source.keys())
+        if "zhihu" not in registered_sources:
+            _scheduler.register_collector(ZhihuCollector())
+        if "wx" not in registered_sources:
+            _scheduler.register_collector(WxCollector())
+        if "twitter" not in registered_sources:
+            _scheduler.register_collector(TwitterCollector())
+
         _collectors_registered = True
 
 
@@ -72,22 +111,24 @@ router = APIRouter(prefix="/collector", tags=["采集管理"])
 
 @router.get("/sources")
 async def list_sources(
+    db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """列出所有注册的采集源及其状态"""
-    _ensure_collectors()
-    collectors = _scheduler.list_collectors()
+    _ensure_collectors(db)
+    collectors = _scheduler.list_collectors(db)
     return success_response(data=collectors)
 
 
 @router.get("/{source}/status")
 async def get_source_status(
     source: str,
+    db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
     """获取单个采集源的当前状态"""
-    _ensure_collectors()
-    status_info = _scheduler.get_collector_status(source)
+    _ensure_collectors(db)
+    status_info = _scheduler.get_collector_status(source, db)
     if status_info is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -107,7 +148,7 @@ async def get_source_metadata(
     current_user: dict = Depends(get_current_user),
 ):
     """查询采集源的同步元数据历史"""
-    _ensure_collectors()
+    _ensure_collectors(db)
     # 先检查 source 是否存在
     if _scheduler.get_collector_status(source) is None:
         raise HTTPException(
@@ -144,7 +185,7 @@ async def trigger_sync(
     current_user: dict = Depends(get_current_user),
 ):
     """手动触发采集器同步（异步：写入任务队列，由采集器进程轮询执行）"""
-    _ensure_collectors()
+    _ensure_collectors(db)
 
     # 校验 sync_type 参数
     try:
@@ -259,7 +300,7 @@ async def list_schedules(
     current_user: dict = Depends(get_current_user),
 ):
     """获取所有采集计划列表"""
-    _ensure_collectors()
+    _ensure_collectors(db)
     schedules = db.query(CollectorSchedule).order_by(
         CollectorSchedule.created_at.desc()
     ).all()
@@ -276,7 +317,7 @@ async def create_schedule(
     current_user: dict = Depends(get_current_user),
 ):
     """创建采集计划"""
-    _ensure_collectors()
+    _ensure_collectors(db)
 
     # 校验采集源
     if _scheduler.get_collector_status(source) is None:
@@ -335,7 +376,7 @@ async def update_schedule(
     current_user: dict = Depends(get_current_user),
 ):
     """更新采集计划"""
-    _ensure_collectors()
+    _ensure_collectors(db)
     schedule = db.query(CollectorSchedule).get(schedule_id)
     if schedule is None:
         raise HTTPException(
@@ -394,7 +435,7 @@ async def delete_schedule(
     current_user: dict = Depends(get_current_user),
 ):
     """删除采集计划"""
-    _ensure_collectors()
+    _ensure_collectors(db)
     schedule = db.query(CollectorSchedule).get(schedule_id)
     if schedule is None:
         raise HTTPException(

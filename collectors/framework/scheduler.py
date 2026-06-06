@@ -3,6 +3,8 @@ import threading
 from datetime import datetime, timezone
 from typing import Optional
 
+from sqlalchemy.orm import Session
+
 from collectors.framework.base import BaseCollector
 from collectors.framework.enums import SyncType, CollectorStatus
 from collectors.framework.base import SyncResult
@@ -20,6 +22,25 @@ class CollectorScheduler:
         self._collectors: dict[str, dict] = {}  # source -> collector info
         self._running: dict[str, bool] = {}  # source -> is_running
         self._last_sync: dict[str, Optional[dict]] = {}  # source -> last sync info
+
+    def _is_running_in_db(self, db: Session, source: str, timeout_minutes: int = 30) -> bool:
+        """检查数据库中是否有正在运行的采集任务（跨进程）"""
+        from core.models.collector_metadata import CollectorSyncMetadata
+        now = datetime.now(timezone.utc)
+        running = db.query(CollectorSyncMetadata).filter(
+            CollectorSyncMetadata.source == source,
+            CollectorSyncMetadata.last_status == CollectorStatus.RUNNING.value,
+        ).order_by(CollectorSyncMetadata.started_at.desc()).first()
+
+        if running is None:
+            return False
+
+        started_at = running.started_at
+        if started_at.tzinfo is None:
+            started_at = started_at.replace(tzinfo=timezone.utc)
+
+        elapsed = (now - started_at).total_seconds()
+        return elapsed <= timeout_minutes * 60
 
     def register_collector(
         self,
@@ -60,29 +81,46 @@ class CollectorScheduler:
             self._last_sync.pop(source, None)
             return True
 
-    def list_collectors(self) -> dict[str, dict]:
-        """列出所有已注册采集器及其状态"""
+    def list_collectors(self, db: Optional[Session] = None) -> dict[str, dict]:
+        """列出所有已注册采集器及其状态
+
+        Args:
+            db: 可选的数据库会话，用于查询跨进程真实运行状态
+        """
         with self._lock:
             result = {}
             for source, info in self._collectors.items():
+                if db is not None:
+                    is_running = self._is_running_in_db(db, source)
+                else:
+                    is_running = self._running.get(source, False)
                 result[source] = {
                     "name": source,
-                    "status": "running" if self._running.get(source) else "idle",
+                    "status": "running" if is_running else "idle",
                     "last_sync": self._last_sync.get(source),
                     "full_sync_cron": info["full_sync_cron"],
                     "incremental_sync_cron": info["incremental_sync_cron"],
                 }
             return result
 
-    def get_collector_status(self, source: str) -> Optional[dict]:
-        """获取单个采集器状态"""
+    def get_collector_status(self, source: str, db: Optional[Session] = None) -> Optional[dict]:
+        """获取单个采集器状态
+
+        Args:
+            source: 采集器名称
+            db: 可选的数据库会话，用于查询跨进程真实运行状态
+        """
         with self._lock:
             if source not in self._collectors:
                 return None
             info = self._collectors[source]
+            if db is not None:
+                is_running = self._is_running_in_db(db, source)
+            else:
+                is_running = self._running.get(source, False)
             return {
                 "name": source,
-                "status": "running" if self._running.get(source) else "idle",
+                "status": "running" if is_running else "idle",
                 "last_sync": self._last_sync.get(source),
                 "full_sync_cron": info["full_sync_cron"],
                 "incremental_sync_cron": info["incremental_sync_cron"],
