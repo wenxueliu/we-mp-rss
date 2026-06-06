@@ -2,9 +2,14 @@
 
 与 zhihu 采集器不同，Twitter timeline 是单源 feed（非分用户模式），
 因此覆盖 sync() 方法实现独立的采集流程。
+
+采集的推文同时写入 tweets 表和 recommend_contents 表，
+使 Twitter 内容进入推荐系统。
 """
 
+import json
 import logging
+from datetime import datetime
 from typing import Optional
 
 from sqlalchemy.exc import IntegrityError
@@ -13,6 +18,8 @@ from collectors.framework.base import BaseCollector, SyncResult
 from collectors.framework.enums import SyncType, CollectorStatus
 from core.models.tweet import Tweet
 from core.database import DB
+from core.recommend.models import RecommendSource, RecommendContent
+from core.recommend.engine import RecommenderEngine, calculate_content_status
 from .adapter import TwitterAdapter
 
 logger = logging.getLogger(__name__)
@@ -107,6 +114,7 @@ class TwitterCollector(BaseCollector):
                 saved, status, err_msg = self._save_tweet(db, tweet_data, sync_type)
                 if saved:
                     new_count += 1
+                    self._save_to_recommend(db, tweet_data)
                 if err_msg:
                     last_error = err_msg
                 if (status == CollectorStatus.DUPLICATE
@@ -200,3 +208,141 @@ class TwitterCollector(BaseCollector):
             db.rollback()
             logger.error("DB write error for tweet %s: %s", tweet_id, e)
             return False, CollectorStatus.ERROR, str(e)
+
+    @staticmethod
+    def _ensure_twitter_source(db) -> int:
+        """获取或创建 Twitter RecommendSource，返回 source_id"""
+        source = db.query(RecommendSource).filter(
+            RecommendSource.source_type == "twitter"
+        ).first()
+        if source:
+            return source.id
+
+        source = RecommendSource(
+            name="Twitter",
+            source_type="twitter",
+            url="twitter://timeline",
+            enabled=True,
+            fetch_interval=24.0,
+        )
+        db.add(source)
+        try:
+            db.commit()
+            return source.id
+        except IntegrityError:
+            db.rollback()
+            # 并发创建时可能冲突，重新查询
+            source = db.query(RecommendSource).filter(
+                RecommendSource.source_type == "twitter"
+            ).first()
+            return source.id if source else 0
+
+    @staticmethod
+    def _save_to_recommend(db, tweet_data: dict) -> bool:
+        """将推文写入 recommend_contents 表（URL 去重）
+
+        Returns:
+            True=成功写入, False=跳过（已存在或写入失败）
+        """
+        tweet_url = (tweet_data.get("url") or "").strip()
+        if not tweet_url:
+            return False
+
+        # URL 去重
+        exists = db.query(
+            db.query(RecommendContent)
+            .filter(RecommendContent.url == tweet_url)
+            .exists()
+        ).scalar()
+        if exists:
+            return False
+
+        source_id = TwitterCollector._ensure_twitter_source(db)
+        if not source_id:
+            return False
+
+        text = str(tweet_data.get("text", ""))
+        author = str(tweet_data.get("author", ""))
+
+        # 推文无标题，用 @作者: 正文前100字符 作为标题
+        title = f"@{author}: {text[:100]}{'...' if len(text) > 100 else ''}"
+
+        # 解析发布时间（Twitter 时间戳格式多样，逐格式尝试）
+        published_at = None
+        ts_str = str(tweet_data.get("timestamp", ""))
+        if ts_str:
+            for fmt in (
+                "%Y-%m-%dT%H:%M:%S%z",       # ISO 8601 with tz
+                "%Y-%m-%dT%H:%M:%S",          # ISO 8601 without tz
+                "%a %b %d %H:%M:%S %z %Y",    # Twitter API format
+                "%a %b %d %H:%M:%S %Y",       # Twitter API format (no tz)
+                "%Y-%m-%d %H:%M:%S",          # Common database format
+            ):
+                try:
+                    published_at = datetime.strptime(ts_str, fmt)
+                    break
+                except ValueError:
+                    continue
+
+        # 构建互动数据
+        extra_info = {
+            "likes": int(tweet_data.get("likes", 0) or 0),
+            "retweets": int(tweet_data.get("retweets", 0) or 0),
+            "replies": int(tweet_data.get("replies", 0) or 0),
+            "views": str(tweet_data.get("views", "")),
+        }
+
+        # 计算推荐分数
+        engine = RecommenderEngine()
+        temp = _TempContent(
+            title=title,
+            url=tweet_url,
+            description=text,
+            author=author,
+            published_at=published_at,
+            tags=None,
+            source_name="Twitter",
+        )
+        result = engine.calculate_score(temp, {})
+        status = calculate_content_status(result.score)
+
+        content = RecommendContent(
+            source_id=source_id,
+            source_type="twitter",
+            source_name="Twitter",
+            title=title,
+            url=tweet_url,
+            description=text,
+            author=author,
+            published_at=published_at,
+            tags=json.dumps(list(extra_info.keys())),
+            freshness_score=result.freshness,
+            recommendation_score=result.score,
+            status=status,
+        )
+        db.add(content)
+        try:
+            db.commit()
+            return True
+        except IntegrityError:
+            db.rollback()
+            return False
+        except Exception as e:
+            db.rollback()
+            logger.error("Recommend write error for tweet %s: %s",
+                         tweet_data.get("id", ""), e)
+            return False
+
+
+class _TempContent:
+    """临时内容对象，用于推荐引擎计算分数"""
+    def __init__(self, title, url, description, author, published_at,
+                 tags, source_name):
+        self.id = 0
+        self.title = title
+        self.url = url
+        self.description = description
+        self.author = author
+        self.published_at = published_at
+        self.tags = tags
+        self.source_name = source_name

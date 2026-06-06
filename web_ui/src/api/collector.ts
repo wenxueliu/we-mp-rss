@@ -39,6 +39,27 @@ export interface SyncResult {
   error_message: string | null;
 }
 
+/** 异步任务触发结果 */
+export interface TaskResult {
+  task_id: number;
+  source: string;
+  sync_type: string;
+  status: string;
+  message: string;
+}
+
+/** 采集任务 */
+export interface CollectorTaskItem {
+  id: number;
+  source: string;
+  sync_type: string;
+  status: "pending" | "processing" | "completed" | "failed";
+  error_message: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string | null;
+}
+
 /** 采集源状态 */
 export interface CollectorStatus {
   name: string;
@@ -60,14 +81,26 @@ export const listCollectors = () => {
   return http.get<Record<string, CollectorInfo>>("/wx/collector/sources");
 };
 
-/** 触发采集同步 */
+/** 触发采集同步（异步：写入任务队列） */
 export const triggerSync = (
   source: string,
   syncType: "incremental" | "full",
 ) => {
-  return http.post<SyncResult>(`/wx/collector/${source}/sync`, null, {
+  return http.post<TaskResult>(`/wx/collector/${source}/sync`, null, {
     params: { sync_type: syncType },
   });
+};
+
+/** 查询采集任务列表 */
+export const listTasks = (source?: string, limit = 20) => {
+  const params: Record<string, any> = { limit };
+  if (source) params.source = source;
+  return http.get<CollectorTaskItem[]>("/wx/collector/tasks", { params });
+};
+
+/** 查询单个采集任务 */
+export const getTask = (taskId: number) => {
+  return http.get<CollectorTaskItem>(`/wx/collector/tasks/${taskId}`);
 };
 
 /** 查询采集源同步元数据历史 */

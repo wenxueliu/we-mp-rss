@@ -25,6 +25,7 @@ services:
       - ../tools:/app/tools
       - ../views:/app/views
       - ../adapters:/app/adapters
+      - ../collectors:/app/collectors
       - ../main.py:/app/main.py
       - ../web.py:/app/web.py
       - ../init_sys.py:/app/init_sys.py

@@ -61,28 +61,39 @@
     <template #actions>
       <div class="card-actions">
         <a-space>
-          <a-dropdown trigger="click">
-            <a-button
-              type="primary"
-              size="small"
-              :disabled="collector.status === 'running'"
-              :loading="syncing === 'incremental'"
-            >
-              <template #icon><icon-thunderbolt /></template>
-              增量采集
-            </a-button>
-            <template #content>
-              <a-doption @click="handleSync('incremental')">
-                增量采集
-              </a-doption>
-              <a-doption @click="handleSync('full')"> 全量采集 </a-doption>
-            </template>
-          </a-dropdown>
+          <a-button
+            type="primary"
+            size="small"
+            :disabled="collector.status === 'running'"
+            :loading="syncingManual"
+            @click="handleSync('incremental')"
+          >
+            <template #icon><icon-thunderbolt /></template>
+            手动采集
+          </a-button>
+              <a-button
+            size="small"
+            :disabled="collector.status === 'running'"
+            :loading="syncingIncremental"
+            @click="handleSync('incremental')"
+          >
+            <template #icon><icon-thunderbolt /></template>
+            增量采集
+          </a-button>
+          <a-button
+            size="small"
+            :disabled="collector.status === 'running'"
+            :loading="syncingFull"
+            @click="handleSync('full')"
+          >
+            <template #icon><icon-thunderbolt /></template>
+            全量采集
+          </a-button>
           <a-button size="small" @click="handleDetail">
             <template #icon><icon-file /></template>
             详情
           </a-button>
-          <a-button size="small" @click="handleConfig" :disabled="!allowConfig">
+          <a-button size="small" @click="handleConfig">
             <template #icon><icon-settings /></template>
             配置
           </a-button>
@@ -108,11 +119,9 @@ const props = withDefaults(
   defineProps<{
     collector: CollectorInfo;
     loading?: boolean;
-    allowConfig?: boolean;
   }>(),
   {
     loading: false,
-    allowConfig: false,
   },
 );
 
@@ -122,7 +131,9 @@ const emit = defineEmits<{
 }>();
 
 const router = useRouter();
-const syncing = ref<"incremental" | "full" | null>(null);
+const syncingManual = ref(false);
+const syncingIncremental = ref(false);
+const syncingFull = ref(false);
 
 const sourceLabel = computed(() => {
   switch (props.collector.name) {
@@ -147,11 +158,16 @@ const formatTime = (timeStr: string | undefined | null): string => {
 };
 
 const handleSync = (type: "incremental" | "full") => {
-  syncing.value = type;
+  if (type === "incremental") {
+    syncingManual.value = true;
+    syncingIncremental.value = true;
+  } else syncingFull.value = true;
   emit("sync", props.collector.name, type);
   // Reset syncing after a timeout so the UI isn't stuck
   setTimeout(() => {
-    syncing.value = null;
+    syncingManual.value = false;
+    if (type === "incremental") syncingIncremental.value = false;
+    else syncingFull.value = false;
   }, 3000);
 };
 

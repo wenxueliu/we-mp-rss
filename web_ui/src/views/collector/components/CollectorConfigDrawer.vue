@@ -8,42 +8,25 @@
     :ok-loading="saving"
   >
     <a-form :model="form" layout="vertical">
-      <a-form-item label="启用采集器">
+      <a-form-item label="启用采集">
         <a-switch v-model="form.enabled" />
+        <template #help>关闭后该采集器将不再按计划执行</template>
       </a-form-item>
 
       <a-form-item label="全量更新 Cron 表达式">
         <a-input
           v-model="form.fullSyncCron"
-          placeholder="如: 0 3 * * 0 (每周日3点)"
+          placeholder="如: 0 3 * * * (每天凌晨3点)"
         />
-        <template #help> 为空表示不启用全量更新 </template>
+        <template #help>为空表示不启用全量更新</template>
       </a-form-item>
 
       <a-form-item label="增量更新 Cron 表达式">
         <a-input
           v-model="form.incrementalSyncCron"
-          placeholder="如: */30 * * * * (每30分钟)"
+          placeholder="如: 0 */2 * * * (每2小时)"
         />
-        <template #help> 为空表示不启用增量更新 </template>
-      </a-form-item>
-
-      <a-form-item label="每页采集数量">
-        <a-input-number
-          v-model="form.maxPerPage"
-          :min="5"
-          :max="50"
-          :default-value="20"
-        />
-      </a-form-item>
-
-      <a-form-item label="最大采集页数">
-        <a-input-number
-          v-model="form.maxPages"
-          :min="1"
-          :max="100"
-          :default-value="10"
-        />
+        <template #help>为空表示不启用增量更新</template>
       </a-form-item>
     </a-form>
   </a-drawer>
@@ -52,6 +35,7 @@
 <script setup lang="ts">
 import { reactive, ref, watch } from "vue";
 import { Message } from "@arco-design/web-vue";
+import { listSchedules, createSchedule, updateSchedule } from "@/api/scheduler";
 
 const props = withDefaults(
   defineProps<{
@@ -66,29 +50,61 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   "update:visible": [value: boolean];
-  save: [source: string, config: Record<string, any>];
+  saved: [];
 }>();
 
 const saving = ref(false);
+const loading = ref(false);
 
 const form = reactive({
   enabled: true,
   fullSyncCron: "",
   incrementalSyncCron: "",
-  maxPerPage: 20,
-  maxPages: 10,
 });
+
+// 存储现有计划的 ID，用于更新而非创建
+let fullScheduleId: number | null = null;
+let incScheduleId: number | null = null;
+
+const loadConfig = async () => {
+  if (!props.source) return;
+  loading.value = true;
+  try {
+    const schedules = await listSchedules();
+    const sourceSchedules = schedules.filter(
+      (s: any) => s.source === props.source,
+    );
+
+    // 重置
+    fullScheduleId = null;
+    incScheduleId = null;
+    form.enabled = true;
+    form.fullSyncCron = "";
+    form.incrementalSyncCron = "";
+
+    for (const s of sourceSchedules) {
+      if (s.sync_type === "full") {
+        form.fullSyncCron = s.cron_expr || "";
+        fullScheduleId = s.id;
+        if (!s.enabled) form.enabled = false;
+      } else if (s.sync_type === "incremental") {
+        form.incrementalSyncCron = s.cron_expr || "";
+        incScheduleId = s.id;
+        if (!s.enabled) form.enabled = false;
+      }
+    }
+  } catch (err: any) {
+    Message.error(err || "加载配置失败");
+  } finally {
+    loading.value = false;
+  }
+};
 
 watch(
   () => props.visible,
   (val) => {
     if (val) {
-      // Reset to defaults when opened
-      form.enabled = true;
-      form.fullSyncCron = "";
-      form.incrementalSyncCron = "";
-      form.maxPerPage = 20;
-      form.maxPages = 10;
+      loadConfig();
     }
   },
 );
@@ -100,11 +116,54 @@ const handleCancel = () => {
 const handleSave = async () => {
   saving.value = true;
   try {
-    emit("save", props.source, { ...form });
+    const baseParams = { source: props.source, enabled: form.enabled };
+
+    // 保存全量计划
+    if (form.fullSyncCron) {
+      if (fullScheduleId) {
+        await updateSchedule(fullScheduleId, {
+          ...baseParams,
+          sync_type: "full",
+          cron_expr: form.fullSyncCron,
+        });
+      } else {
+        const created = await createSchedule({
+          ...baseParams,
+          sync_type: "full",
+          cron_expr: form.fullSyncCron,
+        });
+        fullScheduleId = (created as any).id;
+      }
+    } else if (fullScheduleId) {
+      // cron 表达式清空 → 禁用该计划
+      await updateSchedule(fullScheduleId, { enabled: false });
+    }
+
+    // 保存增量计划
+    if (form.incrementalSyncCron) {
+      if (incScheduleId) {
+        await updateSchedule(incScheduleId, {
+          ...baseParams,
+          sync_type: "incremental",
+          cron_expr: form.incrementalSyncCron,
+        });
+      } else {
+        const created = await createSchedule({
+          ...baseParams,
+          sync_type: "incremental",
+          cron_expr: form.incrementalSyncCron,
+        });
+        incScheduleId = (created as any).id;
+      }
+    } else if (incScheduleId) {
+      await updateSchedule(incScheduleId, { enabled: false });
+    }
+
     Message.success("配置已保存");
+    emit("saved");
     emit("update:visible", false);
-  } catch (err) {
-    Message.error("保存失败");
+  } catch (err: any) {
+    Message.error(err || "保存配置失败");
   } finally {
     saving.value = false;
   }

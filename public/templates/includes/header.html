@@ -236,7 +236,11 @@
             border-radius: 50%;
             border: 2px solid rgba(0,0,0,0.1);
         }
-        
+        /* Breadcrumb navigation */
+        .breadcrumb { font-size: 1rem; font-weight: bold; }
+        .breadcrumb a { color: #000; text-decoration: none; transition: color 0.3s; }
+        .breadcrumb span { color: #363434; text-decoration: none; transition: color 0.3s; }
+
         @media (max-width: 768px) {
             .container { padding: 0 15px; }
             .header-content { flex-wrap: wrap; }
@@ -247,6 +251,8 @@
             .logo { font-size: 1.2rem; }
             .theme-switcher { margin-left: 0; }
             .theme-dropdown { right: -50px; }
+            nav a { padding: 0.75rem 0; font-size: 1rem; min-height: 44px; display: inline-flex; align-items: center; }
+            .btn { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; }
         }
         main { min-height: calc(100vh - 236px); padding: 2rem 0; }
         footer { background: var(--footer-bg); color: white; text-align: center; padding: 2rem 0; margin-top: 3rem; }
@@ -271,8 +277,16 @@
             main { padding: 1rem 0; }
             .card { padding: 1rem; margin-bottom: 1rem; }
             .btn { padding: 0.4rem 0.7rem; font-size: 0.8rem; }
-            .grid-3 { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem; }
+            .grid-3 { grid-template-columns: repeat(2, 1fr); gap: 1rem; }
             .grid-2 { grid-template-columns: 1fr; }
+        }
+        /* Mobile xs: 480px and below */
+        @media (max-width: 480px) {
+            .container { padding: 0 12px; }
+            main { padding: 0.5rem 0; }
+            .grid-3 { grid-template-columns: 1fr; }
+            .breadcrumb { font-size: 0.75rem; }
+            .breadcrumb a, .breadcrumb span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 120px; display: inline-block; vertical-align: middle; }
         }
     </style>
     {% block extra_head %}{% endblock %}

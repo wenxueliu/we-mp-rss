@@ -262,7 +262,6 @@ const routes = [
         component: () => import("@/views/collector/CollectorList.vue"),
         meta: {
           requiresAuth: true,
-          permissions: ["admin"],
         },
       },
       {
@@ -271,7 +270,6 @@ const routes = [
         component: () => import("@/views/collector/CollectorDetail.vue"),
         meta: {
           requiresAuth: true,
-          permissions: ["admin"],
         },
       },
       {

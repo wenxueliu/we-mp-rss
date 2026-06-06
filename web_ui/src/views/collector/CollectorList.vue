@@ -99,24 +99,18 @@
         <a-descriptions-item label="状态">
           <a-tag
             :color="
-              lastSyncResult.status === 'SUCCESS'
+              lastSyncResult.status === 'completed'
                 ? 'green'
-                : lastSyncResult.status === 'ERROR'
+                : lastSyncResult.status === 'failed'
                   ? 'red'
-                  : 'orange'
+                  : 'blue'
             "
           >
-            {{ lastSyncResult.status }}
+            {{ statusLabel(lastSyncResult.status) }}
           </a-tag>
         </a-descriptions-item>
-        <a-descriptions-item label="获取数量">
-          {{ lastSyncResult.items_fetched }}
-        </a-descriptions-item>
-        <a-descriptions-item
-          v-if="lastSyncResult.error_message"
-          label="错误信息"
-        >
-          {{ lastSyncResult.error_message }}
+        <a-descriptions-item label="说明">
+          {{ lastSyncResult.message }}
         </a-descriptions-item>
       </a-descriptions>
     </a-modal>
@@ -125,7 +119,7 @@
     <collector-config-drawer
       v-model:visible="configDrawerVisible"
       :source="configSource"
-      @save="handleSaveConfig"
+      @saved="handleConfigSaved"
     />
   </div>
 </template>
@@ -144,7 +138,7 @@ import {
   listCollectors,
   triggerSync,
   type CollectorInfo,
-  type SyncResult,
+  type TaskResult,
 } from "@/api/collector";
 
 const collectors = ref<Record<string, CollectorInfo>>({});
@@ -152,7 +146,7 @@ const loading = ref(false);
 const error = ref("");
 const activeFilter = ref<"all" | "running" | "error">("all");
 const syncResultVisible = ref(false);
-const lastSyncResult = ref<SyncResult | null>(null);
+const lastSyncResult = ref<TaskResult | null>(null);
 const configDrawerVisible = ref(false);
 const configSource = ref("");
 
@@ -201,12 +195,21 @@ const refreshList = () => {
   fetchCollectors();
 };
 
+const statusLabel = (status: string): string => {
+  switch (status) {
+    case "pending": return "排队中";
+    case "processing": return "采集中";
+    case "completed": return "已完成";
+    case "failed": return "失败";
+    default: return status;
+  }
+};
+
 const handleSync = async (source: string, syncType: "incremental" | "full") => {
   try {
     const result = await triggerSync(source, syncType);
     lastSyncResult.value = result;
     syncResultVisible.value = true;
-    // Refresh list to update status
     await fetchCollectors();
   } catch (err: any) {
     Message.error(err || "触发同步失败");
@@ -219,8 +222,8 @@ const handleOpenConfig = (source: string) => {
   configDrawerVisible.value = true;
 };
 
-const handleSaveConfig = (source: string, config: Record<string, any>) => {
-  Message.success(`采集器 ${source} 配置已保存`);
+const handleConfigSaved = () => {
+  fetchCollectors();
 };
 
 onMounted(() => {

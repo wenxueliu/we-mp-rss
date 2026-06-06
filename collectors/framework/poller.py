@@ -7,10 +7,11 @@ from typing import Callable, Optional
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from collectors.framework.base import BaseCollector
+from collectors.framework.base import BaseCollector, SyncResult
 from collectors.framework.enums import SyncType, CollectorStatus
 from collectors.framework.metadata import CollectorMetadataRepo
 from collectors.framework.scheduler import CollectorScheduler
+from core.models.collector_task import CollectorTask
 from core.models.schedule import CollectorSchedule
 from core.models.collector_metadata import CollectorSyncMetadata
 
@@ -190,11 +191,304 @@ def start_polling(
         time.sleep(poll_interval)
 
 
+def _mark_record_error(db: Session, running_record: Optional[CollectorSyncMetadata], error_message: str) -> None:
+    """将 RUNNING 记录标记为 ERROR"""
+    if running_record is None or not running_record.id:
+        db.rollback()
+        return
+    try:
+        running_record.last_status = CollectorStatus.ERROR.value
+        running_record.error_message = error_message[:500] if error_message else None
+        running_record.completed_at = datetime.now(timezone.utc)
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
+def _update_metadata_error(
+    session_factory: Callable[[], Session],
+    running_record: Optional[CollectorSyncMetadata],
+    error_message: str,
+) -> None:
+    """采集异常时将 RUNNING 记录标记为 ERROR（使用独立 session）"""
+    if running_record is None or not running_record.id:
+        return
+    try:
+        db = session_factory()
+        record = db.query(CollectorSyncMetadata).get(running_record.id)
+        if record:
+            record.last_status = CollectorStatus.ERROR.value
+            record.error_message = error_message[:500] if error_message else None
+            record.completed_at = datetime.now(timezone.utc)
+            db.commit()
+        db.close()
+    except Exception as e:
+        logger.warning("标记采集记录为 ERROR 失败: %s", e)
+        try:
+            db.close()
+        except Exception:
+            pass
+
+
+def _update_metadata(
+    session_factory: Callable[[], Session],
+    record_id: int,
+    result: SyncResult,
+) -> None:
+    """使用独立 session 更新采集元数据（避免采集器关闭共享 session）"""
+    try:
+        db = session_factory()
+        record = db.query(CollectorSyncMetadata).get(record_id)
+        if record:
+            record.last_status = result.status.value
+            record.last_cursor = result.cursor or ""
+            record.items_fetched = result.items_fetched
+            record.items_total = result.items_total
+            record.error_message = result.error_message
+            record.completed_at = datetime.now(timezone.utc)
+            db.commit()
+        db.close()
+    except Exception as e:
+        logger.warning("更新采集元数据失败: %s", e)
+        try:
+            db.close()
+        except Exception:
+            pass
+
+
+def _update_schedule_last_run(
+    session_factory: Callable[[], Session],
+    schedule: CollectorSchedule,
+) -> None:
+    """更新采集计划的上次运行时间（使用独立 session）"""
+    try:
+        db2: Session = session_factory()
+        try:
+            sched = db2.query(CollectorSchedule).get(schedule.id)
+            if sched:
+                sched.last_run_at = datetime.now(timezone.utc)
+                db2.commit()
+        finally:
+            db2.close()
+    except Exception:
+        pass
+
+
+def _process_schedule(
+    session_factory: Callable[[], Session],
+    collector_map: dict[str, BaseCollector],
+    schedule: CollectorSchedule,
+) -> bool:
+    """处理单个采集计划，每个计划使用独立 session
+
+    Returns:
+        True 表示处理了一个计划（无论成功或失败），
+        False 表示跳过（未到期/未注册/正在运行）
+    """
+    db: Session = session_factory()
+    running_record: Optional[CollectorSyncMetadata] = None
+    try:
+        now = datetime.now(timezone.utc)
+        if not is_due(schedule, now):
+            return False
+
+        source = schedule.source
+        if source not in collector_map:
+            logger.warning("采集计划 %s: 采集器 '%s' 未注册，跳过", schedule.id, source)
+            return False
+
+        if _is_collector_running(db, source):
+            logger.info("采集器 '%s' 正在运行中，跳过本轮", source)
+            return False
+
+        # 解析同步类型
+        try:
+            sync_type = SyncType(schedule.sync_type)
+        except ValueError:
+            logger.warning("采集计划 %s: 无效的同步类型 '%s'，跳过", schedule.id, schedule.sync_type)
+            return False
+
+        collector = collector_map[source]
+        scheduler = CollectorScheduler()
+        started_at = datetime.now(timezone.utc)
+
+        # 跨进程锁: 先在 DB 中标记 RUNNING 状态
+        running_record = CollectorSyncMetadata(
+            source=source,
+            sync_type=sync_type.value,
+            last_status=CollectorStatus.RUNNING.value,
+            last_cursor="",
+            items_fetched=0,
+            items_total=0,
+            error_message=None,
+            started_at=started_at,
+            completed_at=started_at,
+        )
+        db.add(running_record)
+        db.commit()
+        db.refresh(running_record)
+        running_id = running_record.id
+
+        scheduler.register_collector(collector)
+        result = scheduler.trigger_sync(source, sync_type)
+        logger.info("采集完成: source=%s, type=%s, status=%s, items=%d",
+                  source, sync_type.value, result.status.value, result.items_fetched)
+
+        # 注意: 采集器内部的 db.close() 可能关闭了共享 session，
+        # 因此后续操作使用独立 session
+        db.close()
+        _update_metadata(session_factory, running_id, result)
+        _update_schedule_last_run(session_factory, schedule)
+
+        return True
+    except (KeyError, RuntimeError) as e:
+        logger.warning("采集器 '%s' 调度异常: %s", schedule.source, e)
+        _update_schedule_last_run(session_factory, schedule)
+        return True
+    except Exception as e:
+        logger.error("采集器 '%s' 执行失败: %s", schedule.source, e, exc_info=True)
+        # 标记记录为 ERROR（不论采集器是正常返回还是抛异常）
+        _update_metadata_error(session_factory, running_record, str(e))
+        _update_schedule_last_run(session_factory, schedule)
+        return True
+    finally:
+        try:
+            db.close()
+        except Exception:
+            pass
+
+
+def _process_pending_tasks(
+    session_factory: Callable[[], Session],
+    collector_map: dict[str, BaseCollector],
+) -> None:
+    """处理待处理的采集任务（手动触发）
+
+    从 collector_tasks 表中取出 status=pending 的任务，
+    逐一执行并更新状态。
+    """
+    db: Session = session_factory()
+    try:
+        pending_tasks = db.query(CollectorTask).filter(
+            CollectorTask.status == "pending",
+        ).order_by(CollectorTask.created_at.asc()).all()
+    finally:
+        db.close()
+
+    for task in pending_tasks:
+        source = task.source
+        if source not in collector_map:
+            logger.warning("采集任务 %d: 采集器 '%s' 未注册，标记为 failed", task.id, source)
+            _update_task_status(session_factory, task.id, "failed", "采集器未注册")
+            continue
+
+        if _is_collector_running(session_factory(), source):
+            logger.info("采集任务 %d: 采集器 '%s' 正在运行中，跳过", task.id, source)
+            continue
+
+        try:
+            sync_type = SyncType(task.sync_type)
+        except ValueError:
+            logger.warning("采集任务 %d: 无效的同步类型 '%s'", task.id, task.sync_type)
+            _update_task_status(session_factory, task.id, "failed", f"无效的同步类型: {task.sync_type}")
+            continue
+
+        logger.info("执行手动采集任务: task_id=%d, source=%s, type=%s", task.id, source, sync_type.value)
+
+        # 标记为 processing
+        _update_task_start(session_factory, task.id)
+
+        collector = collector_map[source]
+        scheduler = CollectorScheduler()
+        started_at = datetime.now(timezone.utc)
+
+        # 跨进程锁: 先在 DB 中标记 RUNNING
+        running_record = CollectorSyncMetadata(
+            source=source,
+            sync_type=sync_type.value,
+            last_status=CollectorStatus.RUNNING.value,
+            last_cursor="",
+            items_fetched=0,
+            items_total=0,
+            error_message=None,
+            started_at=started_at,
+            completed_at=started_at,
+        )
+        db2 = session_factory()
+        try:
+            db2.add(running_record)
+            db2.commit()
+            db2.refresh(running_record)
+            running_id = running_record.id
+        finally:
+            db2.close()
+
+        scheduler.register_collector(collector)
+        try:
+            result = scheduler.trigger_sync(source, sync_type)
+            _update_metadata(session_factory, running_id, result)
+            _update_task_status(session_factory, task.id, "completed",
+                              f"采集完成: {result.items_fetched} 条")
+            logger.info("手动采集任务完成: task_id=%d, source=%s, status=%s, items=%d",
+                      task.id, source, result.status.value, result.items_fetched)
+        except Exception as e:
+            logger.error("手动采集任务失败: task_id=%d, source=%s, error=%s",
+                       task.id, source, e, exc_info=True)
+            _update_metadata_error(session_factory, running_record, str(e))
+            _update_task_status(session_factory, task.id, "failed", str(e))
+
+
+def _update_task_start(
+    session_factory: Callable[[], Session],
+    task_id: int,
+) -> None:
+    """标记任务为 processing 并记录开始时间"""
+    try:
+        db = session_factory()
+        task = db.query(CollectorTask).get(task_id)
+        if task:
+            task.status = "processing"
+            task.started_at = datetime.now(timezone.utc)
+            db.commit()
+        db.close()
+    except Exception as e:
+        logger.warning("更新任务开始状态失败: %s", e)
+        try:
+            db.close()
+        except Exception:
+            pass
+
+
+def _update_task_status(
+    session_factory: Callable[[], Session],
+    task_id: int,
+    status: str,
+    error_message: Optional[str] = None,
+) -> None:
+    """更新采集任务状态"""
+    try:
+        db = session_factory()
+        task = db.query(CollectorTask).get(task_id)
+        if task:
+            task.status = status
+            task.completed_at = datetime.now(timezone.utc)
+            if error_message:
+                task.error_message = error_message[:500]
+            db.commit()
+        db.close()
+    except Exception as e:
+        logger.warning("更新任务状态失败: %s", e)
+        try:
+            db.close()
+        except Exception:
+            pass
+
+
 def _poll_once(
     session_factory: Callable[[], Session],
     collector_map: dict[str, BaseCollector],
 ) -> None:
-    """一次轮询检查
+    """一次轮询检查 — 每个计划使用独立 session，避免对象过期导致的 detached 错误
 
     Args:
         session_factory: 数据库会话工厂函数
@@ -202,81 +496,24 @@ def _poll_once(
     """
     db: Session = session_factory()
     try:
-        # 查询所有启用的采集计划
         schedules = db.query(CollectorSchedule).filter(
             CollectorSchedule.enabled.is_(True)
         ).all()
-
         logger.info("轮询: 找到 %d 个启用的采集计划", len(schedules))
-
-        now = datetime.now(timezone.utc)
-
-        for schedule in schedules:
-            if not is_due(schedule, now):
-                continue
-
-            source = schedule.source
-            if source not in collector_map:
-                logger.warning("采集计划 %s: 采集器 '%s' 未注册，跳过", schedule.id, source)
-                continue
-
-            if _is_collector_running(db, source):
-                logger.info("采集器 '%s' 正在运行中，跳过本轮", source)
-                continue
-
-            # 解析同步类型
-            try:
-                sync_type = SyncType(schedule.sync_type)
-            except ValueError:
-                logger.warning("采集计划 %s: 无效的同步类型 '%s'，跳过", schedule.id, schedule.sync_type)
-                continue
-
-            collector = collector_map[source]
-            scheduler = CollectorScheduler()
-            repo = CollectorMetadataRepo(db)
-            started_at = datetime.now(timezone.utc)
-
-            try:
-                # 跨进程锁: 先在 DB 中标记 RUNNING 状态
-                running_record = CollectorSyncMetadata(
-                    source=source,
-                    sync_type=sync_type.value,
-                    last_status=CollectorStatus.RUNNING.value,
-                    last_cursor="",
-                    items_fetched=0,
-                    items_total=0,
-                    error_message=None,
-                    started_at=started_at,
-                    completed_at=started_at,
-                )
-                db.add(running_record)
-                db.commit()
-                db.refresh(running_record)
-
-                scheduler.register_collector(collector)
-                result = scheduler.trigger_sync(source, sync_type)
-                logger.info("采集完成: source=%s, type=%s, status=%s, items=%d",
-                          source, sync_type.value, result.status.value, result.items_fetched)
-
-                # 更新 RUNNING 记录为实际结果
-                running_record.last_status = result.status.value
-                running_record.last_cursor = result.cursor or ""
-                running_record.items_fetched = result.items_fetched
-                running_record.items_total = result.items_total
-                running_record.error_message = result.error_message
-                running_record.completed_at = datetime.now(timezone.utc)
-
-                # 更新计划的上次运行时间
-                schedule.last_run_at = datetime.now(timezone.utc)
-                db.commit()
-            except KeyError as e:
-                logger.error("采集器 '%s' 不存在: %s", source, e)
-            except RuntimeError as e:
-                logger.warning("采集器 '%s' 已在运行: %s", source, e)
-                # 移除 RUNNING 标记
-                db.rollback()
-            except Exception as e:
-                logger.error("采集器 '%s' 执行失败: %s", source, e, exc_info=True)
-                db.rollback()
     finally:
         db.close()
+
+    # 每个计划独立处理，避免 session 生命周期交叉
+    for schedule in schedules:
+        try:
+            processed = _process_schedule(session_factory, collector_map, schedule)
+            if processed:
+                logger.info("采集计划 %s (%s/%s) 已处理", schedule.id, schedule.source, schedule.sync_type)
+        except Exception as e:
+            logger.error("处理采集计划 %s 异常: %s", schedule.id, e, exc_info=True)
+
+    # 处理手动触发的采集任务（DB 任务队列）
+    try:
+        _process_pending_tasks(session_factory, collector_map)
+    except Exception as e:
+        logger.error("处理手动采集任务异常: %s", e, exc_info=True)

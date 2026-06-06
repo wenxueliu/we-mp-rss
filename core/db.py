@@ -94,8 +94,12 @@ class Db:
     def create_tables(self):
         """Create all tables defined in models"""
         from core.models.base import Base as B # 导入所有模型
+        from sqlalchemy import text
         try:
-            B.metadata.create_all(self.engine)
+            # Use begin() to ensure DDL is committed (AUTOCOMMIT isolation
+            # may not flush DDL to disk without explicit transaction control).
+            with self.engine.begin() as conn:
+                B.metadata.create_all(conn)
         except Exception as e:
             print_error(f"Error creating tables: {e}")
 
@@ -106,7 +110,7 @@ class Db:
         except Exception as e:
             print_error(f"Error creating recommend tables: {e}")
 
-        print('All Tables Created Successfully!')    
+        print('All Tables Created Successfully!')
         
     def close(self) -> None:
         """Close the database connection"""

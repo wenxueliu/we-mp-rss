@@ -20,6 +20,8 @@ from .filter_rule import FilterRule
 from .collector_metadata import CollectorSyncMetadata
 # 导入采集计划模型
 from .schedule import CollectorSchedule
+# 导入采集任务模型
+from .collector_task import CollectorTask
 # 导入知乎文章模型
 from .zhihu_article import ZhihuArticle
 # 导入知乎关注用户模型

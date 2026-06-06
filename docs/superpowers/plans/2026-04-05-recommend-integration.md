@@ -706,7 +706,7 @@ Co-Authored-By: Happy <yesreply@happy.engineering>"
 
 ```python
 class OpenCLICollector(BaseCollector):
-    """opencli-rs 采集器"""
+    """autocli 采集器"""
 
     SUPPORTED_PLATFORMS = {
         "hackernews": ["top", "new", "best", "ask", "show", "job"],
@@ -739,11 +739,11 @@ class OpenCLICollector(BaseCollector):
         platform = config["platform"]
         command = config["command"]
         limit = config["limit"]
-        # 简单实现：调用 opencli-rs CLI
+        # 简单实现：调用 autocli CLI
         try:
             import subprocess
             result = subprocess.run(
-                ["opencli-rs", platform, command, "--limit", str(limit)],
+                ["autocli", platform, command, "--limit", str(limit)],
                 capture_output=True,
                 text=True,
                 timeout=60,

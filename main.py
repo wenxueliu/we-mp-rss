@@ -13,7 +13,7 @@ import os
 def run_collector():
     """采集器 CLI 入口 — 启动 DB 轮询调度
 
-    用法: python3 main.py collector [--poll-interval 60]
+    用法: python3 main.py collector [--poll-interval 60] [--db <连接串>]
     """
     import argparse
     from core.database import DB
@@ -29,7 +29,15 @@ def run_collector():
         default=60,
         help="DB 轮询间隔（秒），默认 60",
     )
+    parser.add_argument(
+        "--db",
+        help="数据库连接字符串，覆盖配置文件中的 db，例如 sqlite:///test/data/db_test.db",
+    )
     args = parser.parse_args()
+
+    if args.db:
+        DB.init(args.db)
+        print_info(f"采集器使用指定数据库: {args.db}")
 
     print_info(f"采集器进程启动 — 轮询间隔: {args.poll_interval}s")
 
@@ -39,7 +47,7 @@ def run_collector():
         "twitter": TwitterCollector(),
         "wx": WxCollector(),
     }
-    print_info("已注册采集器: %s", ", ".join(collector_map.keys()))
+    print_info(f"已注册采集器: {', '.join(collector_map.keys())}")
 
     # 启动 DB 轮询
     start_polling(
@@ -56,6 +64,15 @@ if __name__ == '__main__':
         sys.argv.pop(1)
         run_collector()
         sys.exit(0)
+
+    # --db 参数：覆盖数据库连接，在 DB 初始化前设置环境变量
+    if '--db' in sys.argv:
+        idx = sys.argv.index('--db')
+        if idx + 1 < len(sys.argv):
+            _db_val = sys.argv.pop(idx + 1)
+            sys.argv.pop(idx)
+            os.environ["DB"] = _db_val
+            print_info(f"使用指定数据库: {_db_val}")
 
     # 启动级联同步服务（如果配置为子节点）
     cascade_service_started = False
@@ -95,6 +112,10 @@ if __name__ == '__main__':
         import asyncio
         from jobs.cascade_task_dispatcher import cascade_schedule_service
         cascade_schedule_service.start()
+
+    # 初始化数据库表结构（幂等，仅在表不存在时创建）
+    from core.db import DB
+    DB.create_tables()
 
     if  cfg.args.job =="True" and cfg.get("server.enable_job",False):
         from jobs import start_job

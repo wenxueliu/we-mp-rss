@@ -73,7 +73,16 @@
               @click="handleSync('incremental')"
             >
               <template #icon><icon-thunderbolt /></template>
-              触发增量采集
+              手动采集
+            </a-button>
+            <a-button
+              size="small"
+              :disabled="statusInfo?.status === 'running'"
+              :loading="syncing"
+              @click="handleSync('incremental')"
+            >
+              <template #icon><icon-thunderbolt /></template>
+              增量采集
             </a-button>
             <a-button
               size="small"
@@ -82,7 +91,7 @@
               @click="handleSync('full')"
             >
               <template #icon><icon-thunderbolt /></template>
-              触发全量采集
+              全量采集
             </a-button>
           </a-space>
         </div>
@@ -145,6 +154,52 @@
           </template>
         </a-table>
       </a-card>
+
+      <!-- 手动采集任务列表 -->
+      <a-card class="metadata-card" :bordered="true" style="margin-top: 16px">
+        <template #title>
+          <div class="metadata-title">
+            <span>手动采集任务</span>
+            <a-button size="mini" @click="fetchTasks">
+              <template #icon><icon-refresh /></template>
+            </a-button>
+          </div>
+        </template>
+
+        <a-empty
+          v-if="!tasksLoading && !tasks.length"
+          description="暂无手动采集任务"
+        />
+
+        <a-table
+          v-else
+          :data="tasks"
+          :columns="taskColumns"
+          :loading="tasksLoading"
+          size="small"
+          :bordered="false"
+          :pagination="false"
+        >
+          <template #sync_type="{ record }">
+            <a-tag
+              :color="record.sync_type === 'incremental' ? 'blue' : 'purple'"
+              size="small"
+            >
+              {{ record.sync_type === "incremental" ? "增量" : "全量" }}
+            </a-tag>
+          </template>
+
+          <template #status="{ record }">
+            <a-tag :color="taskStatusColor(record.status)" size="small">
+              {{ taskStatusLabel(record.status) }}
+            </a-tag>
+          </template>
+
+          <template #created_at="{ record }">
+            {{ formatDateTime(record.created_at) }}
+          </template>
+        </a-table>
+      </a-card>
     </template>
   </div>
 </template>
@@ -163,8 +218,10 @@ import {
   getCollectorStatus,
   queryMetadata,
   triggerSync,
+  listTasks,
   type CollectorStatus,
   type SyncMetadata,
+  type CollectorTaskItem,
 } from "@/api/collector";
 
 const route = useRoute();
@@ -173,8 +230,10 @@ const source = computed(() => route.params.source as string);
 
 const statusInfo = ref<CollectorStatus | null>(null);
 const metadata = ref<SyncMetadata[]>([]);
+const tasks = ref<CollectorTaskItem[]>([]);
 const loading = ref(true);
 const metadataLoading = ref(false);
+const tasksLoading = ref(false);
 const syncing = ref(false);
 const error = ref("");
 
@@ -185,6 +244,12 @@ const columns = [
   { title: "获取数", dataIndex: "items_fetched", width: 80 },
   { title: "累计数", dataIndex: "items_total", width: 80 },
   { title: "错误信息", slotName: "error_message", ellipsis: true },
+];
+
+const taskColumns = [
+  { title: "创建时间", slotName: "created_at", width: 160 },
+  { title: "模式", slotName: "sync_type", width: 80 },
+  { title: "状态", slotName: "status", width: 100 },
 ];
 
 const sourceLabel = computed(() => {
@@ -226,13 +291,23 @@ const fetchMetadata = async () => {
   }
 };
 
+const fetchTasks = async () => {
+  tasksLoading.value = true;
+  try {
+    tasks.value = await listTasks(source.value, 10);
+  } catch (err: any) {
+    // 静默失败，不影响主流程
+  } finally {
+    tasksLoading.value = false;
+  }
+};
+
 const handleSync = async (syncType: "incremental" | "full") => {
   syncing.value = true;
   try {
     const result = await triggerSync(source.value, syncType);
-    Message.success(`同步完成: ${result.status}`);
-    await fetchDetail();
-    await fetchMetadata();
+    Message.success(`采集任务已加入队列（任务 #${result.task_id}），采集器将在下次轮询时执行`);
+    await fetchTasks();
   } catch (err: any) {
     Message.error(err || "触发同步失败");
   } finally {
@@ -259,6 +334,26 @@ const goBack = () => {
   router.push("/collectors");
 };
 
+const taskStatusColor = (status: string): string => {
+  switch (status) {
+    case "pending": return "blue";
+    case "processing": return "orange";
+    case "completed": return "green";
+    case "failed": return "red";
+    default: return "gray";
+  }
+};
+
+const taskStatusLabel = (status: string): string => {
+  switch (status) {
+    case "pending": return "排队中";
+    case "processing": return "采集中";
+    case "completed": return "已完成";
+    case "failed": return "失败";
+    default: return status;
+  }
+};
+
 const formatDateTime = (timeStr: string | undefined | null): string => {
   if (!timeStr) return "—";
   try {
@@ -273,6 +368,7 @@ const formatDateTime = (timeStr: string | undefined | null): string => {
 onMounted(() => {
   fetchDetail();
   fetchMetadata();
+  fetchTasks();
 });
 </script>
 

@@ -1,12 +1,36 @@
 """collector API 端到端测试 — SH-001~010"""
 from datetime import datetime, timezone
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 from fastapi import status
 from fastapi.testclient import TestClient
 
 from collectors.framework.enums import CollectorStatus
 from collectors.framework.base import SyncResult
+
+
+def _make_mock_task():
+    """创建一个模拟的 CollectorTask 实例"""
+    task = MagicMock()
+    task.id = 1
+    task.source = "zhihu"
+    task.sync_type = "incremental"
+    task.status = "pending"
+    task.error_message = None
+    task.started_at = None
+    task.completed_at = None
+    task.created_at = datetime.now(timezone.utc).isoformat()
+    task.to_dict.return_value = {
+        "id": task.id,
+        "source": task.source,
+        "sync_type": task.sync_type,
+        "status": task.status,
+        "error_message": task.error_message,
+        "started_at": task.started_at,
+        "completed_at": task.completed_at,
+        "created_at": task.created_at,
+    }
+    return task
 
 
 class TestCollectorAPI:
@@ -18,6 +42,9 @@ class TestCollectorAPI:
         cls._scheduler_patch = patch("apis.collector._scheduler")
         cls.mock_scheduler = cls._scheduler_patch.start()
         patch("apis.collector._collectors_registered", True).start()
+        # Mock CollectorTask in the API module
+        cls._task_patch = patch("apis.collector.CollectorTask")
+        cls.mock_task_cls = cls._task_patch.start()
 
     @classmethod
     def teardown_class(cls):
@@ -33,6 +60,8 @@ class TestCollectorAPI:
             db = MagicMock()
             # 跨进程锁检查: query().filter().order_by().first() → None (未在运行)
             db.query.return_value.filter.return_value.order_by.return_value.first.return_value = None
+            # 待处理任务检查: query().filter().first() → None (无等待任务)
+            db.query.return_value.filter.return_value.first.return_value = None
             return db
         self._db_override = _make_db
 
@@ -44,6 +73,11 @@ class TestCollectorAPI:
 
         self.client = TestClient(app)
         self.mock_scheduler.reset_mock()
+        self.mock_task_cls.reset_mock()
+
+        # 默认: CollectorTask() 返回模拟实例
+        self.mock_task = _make_mock_task()
+        self.mock_task_cls.return_value = self.mock_task
 
     # ── API-SH-001: GET /collector/sources ──
     def test_list_sources(self):
@@ -72,17 +106,11 @@ class TestCollectorAPI:
         assert "wx" in data["data"]
 
     # ── API-SH-002: POST /collector/zhihu/sync?type=incremental ──
-    @patch("apis.collector.CollectorMetadataRepo")
-    def test_trigger_incremental_sync(self, MockRepo):
-        """API-SH-002: POST /collector/zhihu/sync?type=incremental"""
-        self.mock_scheduler.trigger_sync.return_value = SyncResult(
-            status=CollectorStatus.SUCCESS,
-            items_fetched=5,
-        )
+    def test_trigger_incremental_sync(self):
+        """API-SH-002: POST /collector/zhihu/sync?type=incremental — 写入任务队列"""
         self.mock_scheduler.get_collector_status.return_value = {
             "name": "zhihu", "status": "idle",
         }
-        MockRepo.return_value = MagicMock()
 
         resp = self.client.post(
             "/api/v1/wx/collector/zhihu/sync",
@@ -92,22 +120,17 @@ class TestCollectorAPI:
         assert resp.status_code == status.HTTP_200_OK
         data = resp.json()
         assert data["code"] == 0
-        assert data["data"]["status"] == "SUCCESS"
+        assert data["data"]["status"] == "pending"
         assert data["data"]["sync_type"] == "incremental"
-        assert data["data"]["items_fetched"] == 5
+        assert data["data"]["task_id"] > 0
+        assert "队列" in data["data"]["message"]
 
     # ── API-SH-003: POST /collector/zhihu/sync?type=full ──
-    @patch("apis.collector.CollectorMetadataRepo")
-    def test_trigger_full_sync(self, MockRepo):
-        """API-SH-003: POST /collector/zhihu/sync?type=full"""
-        self.mock_scheduler.trigger_sync.return_value = SyncResult(
-            status=CollectorStatus.NO_MORE,
-            items_fetched=42,
-        )
+    def test_trigger_full_sync(self):
+        """API-SH-003: POST /collector/zhihu/sync?type=full — 写入任务队列"""
         self.mock_scheduler.get_collector_status.return_value = {
             "name": "zhihu", "status": "idle",
         }
-        MockRepo.return_value = MagicMock()
 
         resp = self.client.post(
             "/api/v1/wx/collector/zhihu/sync",
@@ -117,17 +140,27 @@ class TestCollectorAPI:
         assert resp.status_code == status.HTTP_200_OK
         data = resp.json()
         assert data["data"]["sync_type"] == "full"
-        assert data["data"]["items_fetched"] == 42
+        assert data["data"]["status"] == "pending"
 
     # ── API-SH-004: POST /collector/zhihu/sync — 重复触发(409) ──
-    @patch("apis.collector.CollectorMetadataRepo")
-    def test_trigger_while_running(self, MockRepo):
-        """API-SH-004: POST /collector/zhihu/sync — 采集中触发返回 409"""
-        self.mock_scheduler.trigger_sync.side_effect = RuntimeError("already running")
+    def test_trigger_while_running(self):
+        """API-SH-004: POST /collector/zhihu/sync — DB 跨进程锁占用返回 409"""
+        def _make_db_locked():
+            db = MagicMock()
+            # 模拟跨进程锁: collector_sync_metadata 中有 RUNNING 记录
+            running_record = MagicMock()
+            running_record.started_at = datetime.now(timezone.utc)
+            db.query.return_value.filter.return_value.order_by.return_value.first.return_value = running_record
+            return db
+        self._db_override = _make_db_locked
+
+        from apis.collector import get_db
+        from web import app
+        app.dependency_overrides[get_db] = self._db_override
+
         self.mock_scheduler.get_collector_status.return_value = {
-            "name": "zhihu", "status": "running",
+            "name": "zhihu", "status": "idle",
         }
-        MockRepo.return_value = MagicMock()
 
         resp = self.client.post(
             "/api/v1/wx/collector/zhihu/sync",
@@ -139,12 +172,9 @@ class TestCollectorAPI:
         assert "正在运行" in data["detail"]["message"]
 
     # ── API-SH-005: POST /collector/invalid/sync — 源不存在(404) ──
-    @patch("apis.collector.CollectorMetadataRepo")
-    def test_sync_nonexistent_source(self, MockRepo):
+    def test_sync_nonexistent_source(self):
         """API-SH-005: POST /collector/invalid/sync — 源不存在 404"""
-        self.mock_scheduler.trigger_sync.side_effect = KeyError("not found")
         self.mock_scheduler.get_collector_status.return_value = None
-        MockRepo.return_value = MagicMock()
 
         resp = self.client.post(
             "/api/v1/wx/collector/invalid/sync",

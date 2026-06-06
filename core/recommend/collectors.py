@@ -150,7 +150,7 @@ class RSSCollector(BaseCollector):
 
 
 class OpenCLICollector(BaseCollector):
-    """opencli-rs 采集器"""
+    """autocli 采集器"""
 
     SUPPORTED_PLATFORMS = {
         "hackernews": ["top", "new", "best", "ask", "show", "job"],
@@ -186,7 +186,7 @@ class OpenCLICollector(BaseCollector):
         try:
             import subprocess
             result = subprocess.run(
-                ["opencli-rs", platform, command, "--limit", str(limit)],
+                ["autocli", platform, command, "--limit", str(limit)],
                 capture_output=True,
                 text=True,
                 timeout=60,

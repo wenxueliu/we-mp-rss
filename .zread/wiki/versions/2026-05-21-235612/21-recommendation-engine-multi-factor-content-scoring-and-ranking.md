@@ -10,7 +10,7 @@ The recommendation system follows a **Collector → Scorer → Store → Rank �
 flowchart TB
     subgraph Sources["Content Sources"]
         RSS["RSS Feeds<br/>feedparser"]
-        OpenCLI["opencli-rs<br/>Platform APIs<br/>(HN, Reddit, YT...)"]
+        OpenCLI["autocli<br/>Platform APIs<br/>(HN, Reddit, YT...)"]
         WeChat["WeChat Official<br/>Accounts<br/>(WxGather)"]
     end
 
@@ -248,9 +248,9 @@ Sources: [core/recommend/collectors.py](core/recommend/collectors.py#L70-L140)
 
 ### OpenCLICollector
 
-Invokes the external `opencli-rs` binary — a Rust-based tool that aggregates content from multiple platforms including Hacker News, Reddit, Bilibili, Zhihu, YouTube, Twitter/X, dev.to, Lobsters, and Stack Overflow. The source URL encodes a platform-command-limit tuple (e.g., `"hackernews:top:10"`).
+Invokes the external `autocli` binary — a Rust-based tool that aggregates content from multiple platforms including Hacker News, Reddit, Bilibili, Zhihu, YouTube, Twitter/X, dev.to, Lobsters, and Stack Overflow. The source URL encodes a platform-command-limit tuple (e.g., `"hackernews:top:10"`).
 
-The collector parses this source string, executes `opencli-rs <platform> <command> --limit <limit>` as a subprocess with a 60-second timeout, parses the JSON stdout, and maps the response into `ContentItem` instances.
+The collector parses this source string, executes `autocli <platform> <command> --limit <limit>` as a subprocess with a 60-second timeout, parses the JSON stdout, and maps the response into `ContentItem` instances.
 
 Supported platform-command combinations:
 

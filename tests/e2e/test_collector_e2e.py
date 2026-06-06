@@ -94,6 +94,7 @@ def e2e_env(mock_adapter):
         def _make_db():
             db = MagicMock()
             db.query.return_value.filter.return_value.order_by.return_value.first.return_value = None
+            db.query.return_value.filter.return_value.first.return_value = None
             return db
         app.dependency_overrides[get_db] = _make_db
 
@@ -117,7 +118,7 @@ class TestP0HappyPath:
 
     # E2E-J1-001: 增量采集首次运行
     def test_incremental_first_run(self, e2e_env):
-        """E2E-J1-001: 增量采集首次运行成功"""
+        """E2E-J1-001: 增量采集首次运行成功（通过 scheduler 直接测试）"""
         env = e2e_env
         adapter = env["mock_adapter"]
         adapter.followings = [{"user_id": "u1", "name": "用户1"}, {"user_id": "u2", "name": "用户2"}]
@@ -131,26 +132,19 @@ class TestP0HappyPath:
             ],
         }
 
-        client = env["client"]
-        resp = client.post(
-            "/api/v1/wx/collector/zhihu/sync",
-            params={"sync_type": "incremental"},
-        )
-
-        assert resp.status_code == status.HTTP_200_OK
-        data = resp.json()["data"]
-        assert data["status"] == "NO_MORE"
-        assert data["items_fetched"] == 4
-        assert data["sync_type"] == "incremental"
-
         scheduler = env["scheduler"]
+        result = scheduler.trigger_sync("zhihu", SyncType.INCREMENTAL)
+
+        assert result.status == CollectorStatus.NO_MORE
+        assert result.items_fetched == 4
+
         last_sync = scheduler._last_sync["zhihu"]
         assert last_sync["status"] == "NO_MORE"
         assert last_sync["items_fetched"] == 4
 
     # E2E-J2-001: 手动触发全量采集
     def test_full_sync(self, e2e_env):
-        """E2E-J2-001: 手动触发全量采集"""
+        """E2E-J2-001: 手动触发全量采集（通过 scheduler 直接测试）"""
         env = e2e_env
         adapter = env["mock_adapter"]
         adapter.followings = [{"user_id": "u1", "name": "用户1"}]
@@ -161,16 +155,11 @@ class TestP0HappyPath:
             ],
         }
 
-        client = env["client"]
-        resp = client.post(
-            "/api/v1/wx/collector/zhihu/sync",
-            params={"sync_type": "full"},
-        )
+        scheduler = env["scheduler"]
+        result = scheduler.trigger_sync("zhihu", SyncType.FULL)
 
-        assert resp.status_code == status.HTTP_200_OK
-        data = resp.json()["data"]
-        assert data["status"] == "NO_MORE"
-        assert data["items_fetched"] == 4
+        assert result.status == CollectorStatus.NO_MORE
+        assert result.items_fetched == 4
 
     # E2E-J5-001: 查询元数据
     def test_query_metadata(self, e2e_env):
@@ -182,7 +171,6 @@ class TestP0HappyPath:
 
         client = env["client"]
 
-        # 先做一次采集以产生元数据
         with patch("apis.collector.CollectorMetadataRepo") as MockRepo:
             mock_repo = MagicMock()
             MockRepo.return_value = mock_repo
@@ -233,7 +221,6 @@ class TestP1ErrorPath:
         env = e2e_env
         adapter = env["mock_adapter"]
         adapter.followings = [{"user_id": "u1", "name": "用户1"}, {"user_id": "u2", "name": "用户2"}]
-        # 第1个用户正常，第2个用户第1页返回 DUPLICATE → 应停止
         adapter.articles = {
             "u1": [
                 ([{"id": "a_new"}], SyncResult(status=CollectorStatus.SUCCESS, cursor="p2")),
@@ -244,16 +231,9 @@ class TestP1ErrorPath:
             ],
         }
 
-        client = env["client"]
-        resp = client.post(
-            "/api/v1/wx/collector/zhihu/sync",
-            params={"sync_type": "incremental"},
-        )
-
-        assert resp.status_code == status.HTTP_200_OK
-        data = resp.json()["data"]
-        # 增量模式遇 DUPLICATE 停止，items_fetched 只包含 u1 的文章
-        assert data["status"] == "DUPLICATE"
+        scheduler = env["scheduler"]
+        result = scheduler.trigger_sync("zhihu", SyncType.INCREMENTAL)
+        assert result.status == CollectorStatus.DUPLICATE
 
     # E2E-J6-001: 限流重试
     def test_rate_limit_retry(self, e2e_env):
@@ -267,16 +247,9 @@ class TestP1ErrorPath:
             ],
         }
 
-        client = env["client"]
-        resp = client.post(
-            "/api/v1/wx/collector/zhihu/sync",
-            params={"sync_type": "incremental"},
-        )
-
-        assert resp.status_code == status.HTTP_200_OK
-        data = resp.json()["data"]
-        # 模拟场景：无限流，采集成功
-        assert data["status"] in ("NO_MORE", "SUCCESS")
+        scheduler = env["scheduler"]
+        result = scheduler.trigger_sync("zhihu", SyncType.INCREMENTAL)
+        assert result.status in (CollectorStatus.NO_MORE, CollectorStatus.SUCCESS)
 
     # E2E-J5-101: 不存在的源
     def test_metadata_nonexistent_source(self, e2e_env):
@@ -327,16 +300,10 @@ class TestP2BoundaryAndState:
         adapter = env["mock_adapter"]
         adapter.followings = []
 
-        client = env["client"]
-        resp = client.post(
-            "/api/v1/wx/collector/zhihu/sync",
-            params={"sync_type": "incremental"},
-        )
-
-        assert resp.status_code == status.HTTP_200_OK
-        data = resp.json()["data"]
-        assert data["status"] == "NO_MORE"
-        assert data["items_fetched"] == 0
+        scheduler = env["scheduler"]
+        result = scheduler.trigger_sync("zhihu", SyncType.INCREMENTAL)
+        assert result.status == CollectorStatus.NO_MORE
+        assert result.items_fetched == 0
 
     # E2E-J4-201: 全量遇重复继续
     def test_full_duplicate_continues(self, e2e_env):
@@ -351,17 +318,10 @@ class TestP2BoundaryAndState:
             ],
         }
 
-        client = env["client"]
-        resp = client.post(
-            "/api/v1/wx/collector/zhihu/sync",
-            params={"sync_type": "full"},
-        )
-
-        assert resp.status_code == status.HTTP_200_OK
-        data = resp.json()["data"]
-        # 全量模式遇 DUPLICATE 继续翻页，最终 NO_MORE
-        assert data["status"] == "NO_MORE"
-        assert data["items_fetched"] == 4
+        scheduler = env["scheduler"]
+        result = scheduler.trigger_sync("zhihu", SyncType.FULL)
+        assert result.status == CollectorStatus.NO_MORE
+        assert result.items_fetched == 4
 
     # E2E-STATE-001: 采集完成回到 IDLE
     def test_state_returns_to_idle_after_sync(self, e2e_env):
@@ -372,23 +332,14 @@ class TestP2BoundaryAndState:
         adapter.articles = {"u1": [([{"id": "a1"}], SyncResult(status=CollectorStatus.NO_MORE))]}
 
         scheduler = env["scheduler"]
-        client = env["client"]
-
         assert scheduler._running.get("zhihu") is False or scheduler._running.get("zhihu") is None
 
-        with patch("apis.collector.CollectorMetadataRepo"):
-            resp = client.post(
-                "/api/v1/wx/collector/zhihu/sync",
-                params={"sync_type": "incremental"},
-            )
-
-        assert resp.status_code == status.HTTP_200_OK
-        # 采集完成后应为 IDLE
+        result = scheduler.trigger_sync("zhihu", SyncType.INCREMENTAL)
+        assert result.status == CollectorStatus.NO_MORE
         assert scheduler._running.get("zhihu") is False
 
-        status_resp = client.get("/api/v1/wx/collector/zhihu/status")
-        assert status_resp.status_code == status.HTTP_200_OK
-        assert status_resp.json()["data"]["status"] == "idle"
+        status_info = scheduler.get_collector_status("zhihu")
+        assert status_info["status"] == "idle"
 
     # E2E-STATE-002: 采集中拒绝新触发
     def test_concurrent_sync_rejected(self, e2e_env):
@@ -397,7 +348,6 @@ class TestP2BoundaryAndState:
         adapter = env["mock_adapter"]
         adapter.followings = [{"user_id": "u1", "name": "用户1"}]
 
-        # 模拟慢采集：fetch_articles 耗时较长
         def slow_fetch(user_id, cursor=None, limit=20):
             time.sleep(0.3)
             return ([{"id": "a1"}], SyncResult(status=CollectorStatus.NO_MORE))
@@ -405,9 +355,6 @@ class TestP2BoundaryAndState:
         adapter.fetch_articles = slow_fetch
 
         scheduler = env["scheduler"]
-        client = env["client"]
-
-        # 直接通过 scheduler 触发采集（会在后台线程运行）
         import threading
 
         results = []
@@ -421,9 +368,8 @@ class TestP2BoundaryAndState:
 
         t = threading.Thread(target=run_sync)
         t.start()
-        time.sleep(0.05)  # 确保第一个采集已开始
+        time.sleep(0.05)
 
-        # 此时采集器正在运行，第二次触发应被拒绝
         with pytest.raises(RuntimeError, match="already running"):
             scheduler.trigger_sync("zhihu", SyncType.INCREMENTAL)
 
@@ -436,19 +382,12 @@ class TestP2BoundaryAndState:
         env = e2e_env
         adapter = env["mock_adapter"]
         adapter.followings = [{"user_id": "u1", "name": "用户1"}]
-        # BaseCollector.sync 在 fetch_articles 异常时捕获并返回 ERROR
         adapter.articles_side_effect = {"u1": Exception("Connection timeout")}
 
-        client = env["client"]
-        resp = client.post(
-            "/api/v1/wx/collector/zhihu/sync",
-            params={"sync_type": "full"},
-        )
-
-        assert resp.status_code == status.HTTP_200_OK
-        data = resp.json()["data"]
-        assert data["status"] == "ERROR"
-        assert data["error_message"] is not None
+        scheduler = env["scheduler"]
+        result = scheduler.trigger_sync("zhihu", SyncType.FULL)
+        assert result.status == CollectorStatus.ERROR
+        assert result.error_message is not None
 
     # E2E-REL-002: 单用户失败不影响其他
     def test_single_user_failure_does_not_affect_others(self, e2e_env):
@@ -464,28 +403,16 @@ class TestP2BoundaryAndState:
             "u1": [([{"id": "a1"}], SyncResult(status=CollectorStatus.NO_MORE))],
             "u3": [([{"id": "a3"}], SyncResult(status=CollectorStatus.NO_MORE))],
         }
-        # u2 抛出异常
         adapter.articles_side_effect = {"u2": Exception("API error")}
 
-        client = env["client"]
-        resp = client.post(
-            "/api/v1/wx/collector/zhihu/sync",
-            params={"sync_type": "full"},
-        )
-
-        assert resp.status_code == status.HTTP_200_OK
-        data = resp.json()["data"]
-        # u1 和 u3 的文章被采集，u2 被跳过
-        # BaseCollector.sync 在用户异常时 break 内层循环但继续外层循环
-        # 注意：当前 BaseCollector.sync 在异常时 break 并返回 ERROR，
-        # 所以 items_fetched 是已成功获取的部分
-        assert data["items_fetched"] >= 1  # at least u1's articles
+        scheduler = env["scheduler"]
+        result = scheduler.trigger_sync("zhihu", SyncType.FULL)
+        assert result.items_fetched >= 1
 
     # E2E-SEC-001: SQL 注入防护
     def test_sql_injection_protection(self, e2e_env):
         """E2E-SEC-001: SQL 注入防护"""
         client = e2e_env["client"]
-        # sync_type 经过 SyncType Enum 校验，非法值返回 400
         resp = client.post(
             "/api/v1/wx/collector/zhihu/sync",
             params={"sync_type": "incremental';DROP TABLE zhihu_articles;--"},
@@ -500,11 +427,8 @@ class TestP2BoundaryAndState:
             "/api/v1/wx/collector/zhihu/sync",
             params={"sync_type": "incremental"},
         )
-        # sync_type 参数是查询参数而非路径参数，路径遍历不适用
-        # 验证 source 路径参数的处理
         resp2 = client.post(
             "/api/v1/wx/collector/../../etc/passwd/sync",
             params={"sync_type": "incremental"},
         )
-        # 路径遍历会被 FastAPI 路由匹配捕获，返回 404/405
         assert resp2.status_code in (status.HTTP_404_NOT_FOUND, status.HTTP_400_BAD_REQUEST, status.HTTP_405_METHOD_NOT_ALLOWED)

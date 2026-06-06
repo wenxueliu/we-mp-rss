@@ -1,0 +1,178 @@
+site: twitter
+name: timeline
+description: Get home timeline tweets from X/Twitter, supports "for-you" and "following" tabs with cursor-based pagination
+domain: x.com
+strategy: cookie
+browser: true
+args:
+  type:
+    type: str
+    default: "for-you"
+    description: Timeline type, "for-you" or "following"
+  limit:
+    type: int
+    default: 20
+    description: Max number of tweets to return
+  cursor:
+    type: str
+    default: ""
+    description: Pagination cursor from previous response's "cursor" column
+  all:
+    type: bool
+    default: false
+    description: Auto-fetch all pages (ignores limit beyond first page)
+columns: [id, author, name, text, likes, retweets, replies, views, timestamp, url, cursor]
+pipeline:
+  - navigate:
+      url: https://x.com/home
+      settleMs: 5000
+  - evaluate: |
+      (async () => {
+        function getCookie(name) {
+          var match = document.cookie.match(new RegExp('(^|; )' + name + '=([^;]+)'));
+          return match ? decodeURIComponent(match[2]) : null;
+        }
+        var ct0 = getCookie('ct0');
+        if (!ct0) throw new Error('Missing ct0 cookie. Are you logged into x.com?');
+
+        var limit = args.limit || 20;
+        var initialCursor = args.cursor || '';
+        var fetchAll = args.all || false;
+        var maxResults = fetchAll ? 99999 : limit;
+        var bearer = 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs=1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
+        var commonHeaders = {
+          'authorization': bearer,
+          'x-twitter-auth-type': 'OAuth2Session',
+          'x-twitter-active-user': 'yes',
+          'x-csrf-token': ct0
+        };
+        var features = {
+          "rweb_video_screen_enabled": false,
+          "profile_label_improvements_pcf_label_in_post_enabled": true,
+          "responsive_web_graphql_timeline_navigation_enabled": true,
+          "responsive_web_graphql_skip_user_profile_image_extensions_enabled": false,
+          "rweb_tipjar_consumption_enabled": false,
+          "verified_phone_label_enabled": false,
+          "creator_subscriptions_tweet_preview_api_enabled": true,
+          "responsive_web_edit_tweet_api_enabled": true,
+          "graphql_is_translatable_rweb_tweet_is_translatable_enabled": true,
+          "view_counts_everywhere_api_enabled": true,
+          "longform_notetweets_consumption_enabled": true,
+          "responsive_web_twitter_article_tweet_consumption_enabled": true,
+          "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": true,
+          "longform_notetweets_rich_text_read_enabled": true,
+          "longform_notetweets_inline_media_enabled": true,
+          "responsive_web_enhance_cards_enabled": false
+        };
+        var timelineType = (args.type || 'for-you').toLowerCase();
+        var queryId = timelineType === 'following' ? '0dateTVgvXjpkf7kyBZy0g' : '7zlnp2TxC044W4C1ZUJMHw';
+        var queryName = timelineType === 'following' ? 'HomeLatestTimeline' : 'HomeTimeline';
+
+        var allTweets = [];
+        var nextCursor = initialCursor || undefined;
+        var hasMore = true;
+
+        while (allTweets.length < maxResults && hasMore) {
+          var variables = {
+            count: Math.min(maxResults - allTweets.length, 100),
+            includePromotedContent: false,
+            latestControlAvailable: true
+          };
+          if (nextCursor) variables.cursor = nextCursor;
+
+          var url = 'https://x.com/i/api/graphql/' + queryId + '/' + queryName + '?variables=' + encodeURIComponent(JSON.stringify(variables)) + '&features=' + encodeURIComponent(JSON.stringify(features));
+          var resp = await fetch(url, { credentials: 'include', headers: commonHeaders });
+          var json = await resp.json();
+
+          var data = json.data;
+          if (!data) break;
+
+          var instructions = [];
+          if (data.home && data.home.home_timeline_urt && data.home.home_timeline_urt.instructions) {
+            instructions = data.home.home_timeline_urt.instructions;
+          }
+          if (instructions.length === 0) break;
+
+          var pageCursor = '';
+          hasMore = false;
+
+          // First pass: extract cursor-bottom (scan all entries, not limited by maxResults)
+          for (var j = 0; j < instructions.length; j++) {
+            var inst = instructions[j];
+            if (inst.type !== 'TimelineAddEntries' || !inst.entries) continue;
+            var entries = inst.entries || [];
+            for (var k = 0; k < entries.length; k++) {
+              var entry = entries[k];
+              var eid = entry.entryId || '';
+              if (eid.startsWith('cursor-bottom-')) {
+                var cursorVal = entry.content && entry.content.value;
+                if (cursorVal && cursorVal !== '0') {
+                  pageCursor = cursorVal;
+                  hasMore = true;
+                }
+              }
+            }
+          }
+
+          // Second pass: collect tweets
+          for (var j = 0; j < instructions.length; j++) {
+            var inst = instructions[j];
+            if (inst.type !== 'TimelineAddEntries' || !inst.entries) continue;
+            var entries = inst.entries || [];
+            for (var k = 0; k < entries.length; k++) {
+              var entry = entries[k];
+              var eid = entry.entryId || '';
+              if (!eid.startsWith('tweet-')) continue;
+              if (allTweets.length >= maxResults) break;
+
+              var itemContent = entry.content && entry.content.itemContent;
+              var tweetRes = itemContent && itemContent.tweet_results;
+              var result = tweetRes && tweetRes.result;
+              if (!result || result.__typename === 'TweetUnavailable' || result.__typename === 'Tombstone') continue;
+              if (result.__typename === 'Tweet') result = result.tweet_result || result;
+
+              var core = result.core || {};
+              var userResult = core.user_results && core.user_results.result;
+              var userCore = userResult && userResult.core || {};
+              var userLegacy = userResult && userResult.legacy || {};
+              var legacy = result.legacy || {};
+
+              var tweetId = result.rest_id || legacy.id_str || '';
+              var screenName = userCore.screen_name || userLegacy.screen_name || 'unknown';
+              var displayName = userCore.name || userLegacy.name || 'unknown';
+              var fullText = legacy.full_text || legacy.text || '';
+              var createdAt = legacy.created_at || '';
+
+              allTweets.push({
+                id: tweetId,
+                author: screenName,
+                name: displayName,
+                text: fullText.substring(0, 500),
+                likes: legacy.favorite_count || 0,
+                retweets: legacy.retweet_count || 0,
+                replies: legacy.reply_count || 0,
+                views: result.views && result.views.count !== undefined ? String(result.views.count) : '',
+                timestamp: createdAt,
+                url: tweetId ? 'https://x.com/' + screenName + '/status/' + tweetId : '',
+                cursor: ''  // set below
+              });
+            }
+            if (allTweets.length >= maxResults) break;
+          }
+
+          // Assign page cursor to all tweets fetched in this iteration
+          if (pageCursor) {
+            var pageStart = Math.max(0, allTweets.length - 100);
+            for (var t = pageStart; t < allTweets.length; t++) {
+              allTweets[t].cursor = pageCursor;
+            }
+          }
+
+          nextCursor = pageCursor || undefined;
+          if (!hasMore || !nextCursor) break;
+          if (!fetchAll) break;
+        }
+
+        return allTweets;
+      })()
+  - limit: '${{ args.all ? 99999 : args.limit }}'

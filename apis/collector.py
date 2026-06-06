@@ -13,6 +13,7 @@ from core.auth import get_current_user
 from core.database import get_db
 from core.models.schedule import CollectorSchedule
 from core.models.collector_metadata import CollectorSyncMetadata
+from core.models.collector_task import CollectorTask
 from sqlalchemy.orm import Session
 
 from collectors.framework.scheduler import CollectorScheduler
@@ -25,7 +26,7 @@ from collectors.twitter.collector import TwitterCollector
 
 logger = logging.getLogger(__name__)
 
-# 全局调度器实例（用于手动触发）
+# 全局调度器实例（元数据查询用，不再用于直接触发采集）
 _scheduler = CollectorScheduler()
 _collectors_registered = False
 
@@ -34,7 +35,6 @@ def _ensure_collectors():
     """确保采集器已注册到调度器"""
     global _collectors_registered
     if not _collectors_registered:
-        # 不再注册硬编码定时配置 — 改由 DB 轮询调度
         _scheduler.register_collector(ZhihuCollector())
         _scheduler.register_collector(WxCollector())
         _scheduler.register_collector(TwitterCollector())
@@ -45,7 +45,7 @@ def _check_cross_process_lock(db: Session, source: str, timeout_minutes: int = 3
     """检查跨进程采集锁
 
     在 collector_sync_metadata 中查找 status=RUNNING 且未超时的记录。
-    如果存在，说明另一个进程（采集器或 API 手动触发）正在采集同一数据源。
+    如果存在，说明另一个进程（采集器进程）正在采集同一数据源。
 
     Returns:
         True 如果锁被占用 (采集器在运行)
@@ -143,7 +143,7 @@ async def trigger_sync(
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user),
 ):
-    """手动触发采集器同步"""
+    """手动触发采集器同步（异步：写入任务队列，由采集器进程轮询执行）"""
     _ensure_collectors()
 
     # 校验 sync_type 参数
@@ -158,21 +158,8 @@ async def trigger_sync(
             ),
         )
 
-    # 跨进程锁检查: 采集器进程可能在运行同一数据源
-    if _check_cross_process_lock(db, source):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=error_response(
-                code=40901,
-                message=f"采集源 '{source}' 正在运行中（可能由采集器进程执行），请等待完成后再试",
-            ),
-        )
-
-    # 触发采集
-    started_at = datetime.now(timezone.utc)
-    try:
-        result: SyncResult = _scheduler.trigger_sync(source, st)
-    except KeyError:
+    # 校验采集源是否存在
+    if _scheduler.get_collector_status(source) is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=error_response(
@@ -180,7 +167,9 @@ async def trigger_sync(
                 message=f"采集源 '{source}' 不存在",
             ),
         )
-    except RuntimeError:
+
+    # 跨进程锁检查: 采集器进程可能在运行同一数据源
+    if _check_cross_process_lock(db, source):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=error_response(
@@ -189,26 +178,76 @@ async def trigger_sync(
             ),
         )
 
-    # 保存元数据
-    try:
-        repo = CollectorMetadataRepo(db)
-        repo.save_metadata(
-            source=source,
-            sync_type=st,
-            result=result,
-            started_at=started_at,
+    # 检查是否已有同源的 pending 任务
+    existing_pending = db.query(CollectorTask).filter(
+        CollectorTask.source == source,
+        CollectorTask.status == "pending",
+    ).first()
+    if existing_pending is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=error_response(
+                code=40902,
+                message=f"采集源 '{source}' 已有等待中的采集任务，请等待完成后再试",
+            ),
         )
-    except Exception as e:
-        logger.warning("保存采集元数据失败: %s", e)
+
+    # 写入任务队列（由采集器进程轮询执行）
+    task = CollectorTask(
+        source=source,
+        sync_type=st.value,
+        status="pending",
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+
+    logger.info("手动采集任务已入队: source=%s, type=%s, task_id=%d", source, st.value, task.id)
 
     return success_response(data={
+        "task_id": task.id,
         "source": source,
         "sync_type": st.value,
-        "status": result.status.value,
-        "items_fetched": result.items_fetched,
-        "items_total": result.items_total,
-        "error_message": result.error_message,
+        "status": "pending",
+        "message": "采集任务已加入队列，采集器将在下次轮询时执行",
     })
+
+
+# ── 采集任务队列 ──
+
+
+@router.get("/tasks")
+async def list_tasks(
+    source: Optional[str] = Query(None, description="按采集源筛选"),
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """查询采集任务列表（手动触发的采集请求）"""
+    q = db.query(CollectorTask).order_by(CollectorTask.created_at.desc())
+    if source:
+        q = q.filter(CollectorTask.source == source)
+    tasks = q.limit(limit).all()
+    return success_response(data=[t.to_dict() for t in tasks])
+
+
+@router.get("/tasks/{task_id}")
+async def get_task(
+    task_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """查询单个采集任务状态"""
+    task = db.query(CollectorTask).get(task_id)
+    if task is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=error_response(
+                code=40401,
+                message="采集任务不存在",
+            ),
+        )
+    return success_response(data=task.to_dict())
 
 
 # ── 采集计划 CRUD ──
