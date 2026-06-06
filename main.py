@@ -21,6 +21,7 @@ def run_collector():
     from collectors.zhihu.collector import ZhihuCollector
     from collectors.twitter.collector import TwitterCollector
     from collectors.wx.collector import WxCollector
+    from collectors.bilibili.collector import BilibiliFavoriteCollector
 
     parser = argparse.ArgumentParser(description="shiji 采集器进程")
     parser.add_argument(
@@ -46,6 +47,7 @@ def run_collector():
         "zhihu": ZhihuCollector(),
         "twitter": TwitterCollector(),
         "wx": WxCollector(),
+        "bilibili": BilibiliFavoriteCollector(),
     }
     print_info(f"已注册采集器: {', '.join(collector_map.keys())}")
 
