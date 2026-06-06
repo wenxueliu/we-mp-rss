@@ -9,7 +9,8 @@ services:
     env_file:
       - .env.test
     environment:
-      DB: sqlite:///app/test/data/db_test.db
+      # 注意：SQLite URL 中 3 斜杠=相对路径，4 斜杠=绝对路径
+      DB: sqlite:////app/test/data/db_test.db
       DEBUG: "True"
       AUTO_RELOAD: "True"
     ports:

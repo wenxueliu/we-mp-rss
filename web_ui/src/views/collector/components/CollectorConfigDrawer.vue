@@ -93,17 +93,23 @@ const loadConfig = async () => {
     form.fullSyncCron = "";
     form.incrementalSyncCron = "";
 
+    // 检查是否有任何 schedule 是启用的
+    // form.enabled 应追踪"是否有至少一个 schedule 启用"
+    let anyEnabled = false;
     for (const s of sourceSchedules) {
       if (s.sync_type === "full") {
         form.fullSyncCron = s.cron_expr || "";
         fullScheduleId = s.id;
-        if (!s.enabled) form.enabled = false;
       } else if (s.sync_type === "incremental") {
         form.incrementalSyncCron = s.cron_expr || "";
         incScheduleId = s.id;
-        if (!s.enabled) form.enabled = false;
+      }
+      if (s.enabled) {
+        anyEnabled = true;
       }
     }
+    // 只有当至少有一个 schedule 是启用的时候，form.enabled 才为 true
+    form.enabled = anyEnabled;
   } catch (err: any) {
     Message.error(err || "加载配置失败");
   } finally {
