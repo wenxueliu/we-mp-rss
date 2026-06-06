@@ -84,7 +84,11 @@ pipeline:
 
           if (isCreatorFormat) {
             // creators/extra_card API 格式
-            id = item.token || item.id || '';
+            // 使用 banner_order 或从 url 提取作为唯一 ID
+            id = item.banner_order || item.id || '';
+            // 从 URL 提取 pin ID
+            const urlMatch = item.url ? item.url.match(/\/pin\/(\d+)/) : null;
+            const pinId = urlMatch ? urlMatch[1] : '';
             title = item.name || '';
             url = item.url || '';
             excerpt = item.entrance_word || item.resource_name || '';
