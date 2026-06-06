@@ -1,6 +1,7 @@
 """知乎采集器 — BaseCollector 实现"""
 import json
 import logging
+import re
 import subprocess
 from datetime import datetime, timezone
 from typing import Optional
@@ -19,6 +20,12 @@ logger = logging.getLogger(__name__)
 INCREMENTAL_LIMIT = 50
 FULL_LIMIT = 1000
 PAGE_SIZE = 50
+
+
+def _strip_ansi(text: str) -> str:
+    """Remove ANSI escape codes from text"""
+    ansi_escape = re.compile(r'\x1b\[[0-9;]*[a-zA-Z]')
+    return ansi_escape.sub('', text)
 
 
 class ZhihuCollector(BaseCollector):
@@ -42,7 +49,7 @@ class ZhihuCollector(BaseCollector):
             if result.returncode != 0:
                 logger.error("autocli failed: %s", result.stderr)
                 return {}
-            output = result.stdout.strip()
+            output = _strip_ansi(result.stdout.strip())
             if not output:
                 return {}
             try:
