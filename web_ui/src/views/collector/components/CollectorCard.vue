@@ -60,44 +60,42 @@
 
     <template #actions>
       <div class="card-actions">
-        <a-space>
-          <a-button
-            type="primary"
-            size="small"
-            :disabled="collector.status === 'running'"
-            :loading="syncingManual"
-            @click="handleSync('incremental')"
-          >
-            <template #icon><icon-thunderbolt /></template>
-            手动采集
-          </a-button>
-              <a-button
-            size="small"
-            :disabled="collector.status === 'running'"
-            :loading="syncingIncremental"
-            @click="handleSync('incremental')"
-          >
-            <template #icon><icon-thunderbolt /></template>
-            增量采集
-          </a-button>
-          <a-button
-            size="small"
-            :disabled="collector.status === 'running'"
-            :loading="syncingFull"
-            @click="handleSync('full')"
-          >
-            <template #icon><icon-thunderbolt /></template>
-            全量采集
-          </a-button>
-          <a-button size="small" @click="handleDetail">
-            <template #icon><icon-file /></template>
-            详情
-          </a-button>
-          <a-button size="small" @click="handleConfig">
-            <template #icon><icon-settings /></template>
-            配置
-          </a-button>
-        </a-space>
+        <a-button
+          type="primary"
+          size="small"
+          :disabled="collector.status === 'running'"
+          :loading="syncingManual"
+          @click="handleSync('incremental', 'manual')"
+        >
+          <template #icon><icon-thunderbolt /></template>
+          手动采集
+        </a-button>
+        <a-button
+          size="small"
+          :disabled="collector.status === 'running'"
+          :loading="syncingIncremental"
+          @click="handleSync('incremental', 'incremental')"
+        >
+          <template #icon><icon-thunderbolt /></template>
+          增量采集
+        </a-button>
+        <a-button
+          size="small"
+          :disabled="collector.status === 'running'"
+          :loading="syncingFull"
+          @click="handleSync('full', 'full')"
+        >
+          <template #icon><icon-thunderbolt /></template>
+          全量采集
+        </a-button>
+        <a-button size="small" @click="handleDetail">
+          <template #icon><icon-file /></template>
+          详情
+        </a-button>
+        <a-button size="small" @click="handleConfig">
+          <template #icon><icon-settings /></template>
+          配置
+        </a-button>
       </div>
     </template>
   </a-card>
@@ -157,17 +155,25 @@ const formatTime = (timeStr: string | undefined | null): string => {
   }
 };
 
-const handleSync = (type: "incremental" | "full") => {
-  if (type === "incremental") {
+const handleSync = (type: "incremental" | "full", buttonType: "manual" | "incremental" | "full") => {
+  // 只激活点击按钮的 loading 状态
+  if (buttonType === "manual") {
     syncingManual.value = true;
+  } else if (buttonType === "incremental") {
     syncingIncremental.value = true;
-  } else syncingFull.value = true;
+  } else {
+    syncingFull.value = true;
+  }
   emit("sync", props.collector.name, type);
   // Reset syncing after a timeout so the UI isn't stuck
   setTimeout(() => {
-    syncingManual.value = false;
-    if (type === "incremental") syncingIncremental.value = false;
-    else syncingFull.value = false;
+    if (buttonType === "manual") {
+      syncingManual.value = false;
+    } else if (buttonType === "incremental") {
+      syncingIncremental.value = false;
+    } else {
+      syncingFull.value = false;
+    }
   }, 3000);
 };
 
@@ -253,7 +259,9 @@ const handleConfig = () => {
 
 .card-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
+  gap: 8px;
   padding: 8px 0;
 }
 
@@ -269,6 +277,15 @@ const handleConfig = () => {
 @media (max-width: 768px) {
   .info-grid {
     grid-template-columns: 1fr;
+  }
+
+  .card-actions {
+    flex-direction: column;
+    justify-content: stretch;
+  }
+
+  .card-actions :deep(.arco-btn) {
+    width: 100%;
   }
 }
 </style>

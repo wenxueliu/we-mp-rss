@@ -64,36 +64,34 @@
           </div>
         </div>
         <div class="overview-actions">
-          <a-space>
-            <a-button
-              type="primary"
-              size="small"
-              :disabled="statusInfo?.status === 'running'"
-              :loading="syncing"
-              @click="handleSync('incremental')"
-            >
-              <template #icon><icon-thunderbolt /></template>
-              手动采集
-            </a-button>
-            <a-button
-              size="small"
-              :disabled="statusInfo?.status === 'running'"
-              :loading="syncing"
-              @click="handleSync('incremental')"
-            >
-              <template #icon><icon-thunderbolt /></template>
-              增量采集
-            </a-button>
-            <a-button
-              size="small"
-              :disabled="statusInfo?.status === 'running'"
-              :loading="syncing"
-              @click="handleSync('full')"
-            >
-              <template #icon><icon-thunderbolt /></template>
-              全量采集
-            </a-button>
-          </a-space>
+          <a-button
+            type="primary"
+            size="small"
+            :disabled="statusInfo?.status === 'running'"
+            :loading="syncing"
+            @click="handleSync('incremental')"
+          >
+            <template #icon><icon-thunderbolt /></template>
+            手动采集
+          </a-button>
+          <a-button
+            size="small"
+            :disabled="statusInfo?.status === 'running'"
+            :loading="syncing"
+            @click="handleSync('incremental')"
+          >
+            <template #icon><icon-thunderbolt /></template>
+            增量采集
+          </a-button>
+          <a-button
+            size="small"
+            :disabled="statusInfo?.status === 'running'"
+            :loading="syncing"
+            @click="handleSync('full')"
+          >
+            <template #icon><icon-thunderbolt /></template>
+            全量采集
+          </a-button>
         </div>
       </a-card>
 
@@ -433,6 +431,9 @@ onMounted(() => {
 }
 
 .overview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-top: 16px;
   padding-top: 16px;
   border-top: 1px solid var(--color-border-2);
@@ -461,6 +462,14 @@ onMounted(() => {
 @media (max-width: 768px) {
   .overview-grid {
     grid-template-columns: repeat(2, 1fr);
+  }
+
+  .overview-actions {
+    flex-direction: column;
+  }
+
+  .overview-actions :deep(.arco-btn) {
+    width: 100%;
   }
 }
 </style>

@@ -2,7 +2,7 @@
   <a-drawer
     :visible="visible"
     :title="`采集器配置 - ${source}`"
-    :width="420"
+    :width="drawerWidth"
     @cancel="handleCancel"
     @ok="handleSave"
     :ok-loading="saving"
@@ -33,7 +33,7 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, watch } from "vue";
+import { reactive, ref, watch, computed } from "vue";
 import { Message } from "@arco-design/web-vue";
 import { listSchedules, createSchedule, updateSchedule } from "@/api/scheduler";
 
@@ -55,6 +55,17 @@ const emit = defineEmits<{
 
 const saving = ref(false);
 const loading = ref(false);
+
+// 移动端 drawer 宽度自适应
+const isMobile = ref(window.innerWidth < 480);
+const drawerWidth = computed(() => (isMobile.value ? "100vw" : 420));
+
+// 监听窗口大小变化
+if (typeof window !== "undefined") {
+  window.addEventListener("resize", () => {
+    isMobile.value = window.innerWidth < 480;
+  });
+}
 
 const form = reactive({
   enabled: true,

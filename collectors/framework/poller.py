@@ -505,6 +505,21 @@ def _poll_once(
 
     # 每个计划独立处理，避免 session 生命周期交叉
     for schedule in schedules:
+        # 在处理每个 schedule 前，检查是否有该 source 的 pending task
+        # 这样可以避免竞态条件（检查和处理之间创建的任务）
+        db_check = session_factory()
+        try:
+            pending_task = db_check.query(CollectorTask).filter(
+                CollectorTask.source == schedule.source,
+                CollectorTask.status.in_(["pending", "processing"])
+            ).first()
+        finally:
+            db_check.close()
+
+        if pending_task:
+            logger.info("采集计划 %s (%s/%s) 跳过（存在 pending task: %s）",
+                       schedule.id, schedule.source, schedule.sync_type, pending_task.id)
+            continue
         try:
             processed = _process_schedule(session_factory, collector_map, schedule)
             if processed:
