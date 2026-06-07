@@ -231,7 +231,7 @@ export const createPreset = (data: {
 export interface SearchResult {
   id: number
   title: string
-  summary?: string
+  description?: string
   url: string
   author?: string
   source_type: string
@@ -243,7 +243,7 @@ export interface SearchResult {
  * 搜索推荐内容
  */
 export const searchContents = (q: string, signal?: AbortSignal) => {
-  return http.get<{ code: number; data: { items: SearchResult[]; total: number } }>(
+  return http.get<{ items: SearchResult[]; total: number }>(
     '/wx/search',
     { params: { q }, signal }
   )

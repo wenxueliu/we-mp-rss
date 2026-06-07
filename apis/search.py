@@ -36,10 +36,11 @@ async def search(
             keyword = keyword[:MAX_KEYWORD_LENGTH]
 
         query = session.query(RecommendContent).filter(
+            RecommendContent.is_processed == False,
             or_(
                 RecommendContent.title.like(f"%{keyword}%"),
                 RecommendContent.description.like(f"%{keyword}%"),
-            )
+            ),
         ).order_by(RecommendContent.id.desc()).limit(MAX_RESULTS)
 
         total = query.count()
@@ -50,7 +51,7 @@ async def search(
                 {
                     "id": item.id,
                     "title": item.title,
-                    "summary": item.description,
+                    "description": item.description,
                     "url": item.url,
                     "author": item.author,
                     "source_type": item.source_type,

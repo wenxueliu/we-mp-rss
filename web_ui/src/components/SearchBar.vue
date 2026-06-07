@@ -50,8 +50,7 @@ const search = async () => {
 
   try {
     const res = await searchContents(keyword, abortController.signal)
-    const results = res as unknown as SearchResult[]
-    emit('search', results)
+    emit('search', res.items || [])
   } catch (error: unknown) {
     if (error instanceof DOMException && error.name === 'AbortError') {
       return
