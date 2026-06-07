@@ -10,8 +10,9 @@ from sqlalchemy.exc import IntegrityError
 from collectors.framework.autocli import is_auth_error, run_autocli
 from collectors.framework.base import BaseCollector, SyncResult
 from collectors.framework.enums import SyncType, CollectorStatus
-from core.models.zhihu_activity import ZhihuActivity
 from core.models.zhihu_following import ZhihuFollowing
+from core.recommend.models import RecommendSource, RecommendContent
+from core.recommend.engine import RecommenderEngine, calculate_content_status
 from core.database import DB
 from core.config import cfg
 
@@ -485,8 +486,8 @@ class ZhihuCollector(BaseCollector):
                 if item_id:
                     seen_ids.add(item_id)
 
-                # 保存到数据库
-                saved = self._save_activity(db, current_user, user_token, item)
+                # 保存到数据库(写入 recommend_contents)
+                saved = self._save_to_recommend(db, item)
                 if saved:
                     all_activities.append(item)
 
@@ -500,56 +501,80 @@ class ZhihuCollector(BaseCollector):
 
         return all_activities[:limit], stopped_by_duplicate
 
-    def _save_activity(
+    def _save_to_recommend(
         self,
         db,
-        current_user: str,
-        user_token: str,
         activity_data: dict,
     ) -> bool:
-        """保存单条动态到数据库
+        """将单条知乎动态写入 recommend_contents 表（URL 去重）
+
+        字段映射(跟 Twitter 一样,内容驱动路径):
+          - title → title
+          - url → url
+          - excerpt → description
+          - created_time → published_at
+          - voteup_count / comment_count / user_token / owner_token / activity_type
+            不映射(用户决策:当普通文本,推荐引擎自己算分)
 
         Returns:
             True=成功写入, False=跳过（已存在或写入失败）
         """
-        activity_id = activity_data.get("id", "")
-        if not activity_id:
+        url = (activity_data.get("url") or "").strip()
+        if not url:
             return False
 
         # URL 去重
-        url = activity_data.get("url", "").strip()
-        if url:
-            exists = db.query(
-                db.query(ZhihuActivity)
-                .filter(ZhihuActivity.url == url)
-                .exists()
-            ).scalar()
-            if exists:
-                return False
+        exists = db.query(
+            db.query(RecommendContent)
+            .filter(RecommendContent.url == url)
+            .exists()
+        ).scalar()
+        if exists:
+            return False
 
-        # 解析创建时间
-        created_time = None
-        ts = activity_data.get("created_at", "")
-        if ts:
+        source_id = self._ensure_zhihu_source(db)
+        if not source_id:
+            logger.error("无法获取/创建知乎 RecommendSource,跳过 url=%s", url)
+            return False
+
+        title = str(activity_data.get("title", ""))
+        excerpt = str(activity_data.get("excerpt", ""))
+
+        # 解析发布时间（知乎 created_time 格式: ISO 8601）
+        published_at = None
+        ts_str = str(activity_data.get("created_time", ""))
+        if ts_str:
             try:
-                created_time = datetime.fromisoformat(ts.replace('Z', '+00:00'))
+                published_at = datetime.fromisoformat(ts_str.replace('Z', '+00:00'))
             except ValueError:
                 pass
 
-        record = ZhihuActivity(
-            id=activity_id,
-            user_token=user_token,
-            owner_token=current_user,
-            activity_type=activity_data.get("type", ""),
-            title=activity_data.get("title", ""),
+        # 计算推荐分数（让推荐引擎自己评估,不用人工注入质量分）
+        engine = RecommenderEngine()
+        temp = _TempRecommendContent(
+            title=title,
             url=url,
-            excerpt=activity_data.get("excerpt", ""),
-            voteup_count=activity_data.get("voteup_count", 0),
-            comment_count=activity_data.get("comment_count", 0),
-            created_time=created_time,
-            created_at=datetime.now(timezone.utc),
+            description=excerpt,
+            published_at=published_at,
+            source_name="知乎动态",
         )
-        db.add(record)
+        result = engine.calculate_score(temp, {})
+        status = calculate_content_status(result.score)
+
+        content = RecommendContent(
+            source_id=source_id,
+            source_type="zhihu",
+            source_name="知乎动态",
+            title=title,
+            url=url,
+            description=excerpt,
+            published_at=published_at,
+            tags=json.dumps(["zhihu"]),
+            freshness_score=result.freshness,
+            recommendation_score=result.score,
+            status=status,
+        )
+        db.add(content)
         try:
             db.commit()
             return True
@@ -558,5 +583,58 @@ class ZhihuCollector(BaseCollector):
             return False
         except Exception as e:
             db.rollback()
-            logger.error("保存动态失败: %s", e)
+            logger.error("保存推荐内容失败: %s", e)
             return False
+
+    @staticmethod
+    def _ensure_zhihu_source(db) -> int:
+        """获取或创建知乎 RecommendSource（占位,只为填上 source_id 满足 NOT NULL）
+
+        跟 TwitterCollector._ensure_twitter_source 同样的模式。
+        这条 RecommendSource 不会出现在 UI 也不会被任务调度使用,只是 schema 完整性占位。
+        """
+        source = db.query(RecommendSource).filter(
+            RecommendSource.source_type == "zhihu"
+        ).first()
+        if source:
+            return source.id
+
+        source = RecommendSource(
+            name="知乎动态",
+            source_type="zhihu",
+            url="zhihu://activities",
+            enabled=True,
+            fetch_interval=24.0,
+        )
+        db.add(source)
+        try:
+            db.commit()
+            return source.id
+        except IntegrityError:
+            db.rollback()
+            # 并发创建时可能冲突,重新查询
+            source = db.query(RecommendSource).filter(
+                RecommendSource.source_type == "zhihu"
+            ).first()
+            return source.id if source else 0
+
+
+class _TempRecommendContent:
+    """临时内容对象,用于推荐引擎计算分数（参考 TwitterCollector._TempContent）"""
+    def __init__(
+        self,
+        title: str,
+        url: str,
+        description: str,
+        published_at,
+        source_name: str,
+    ):
+        self.id = 0
+        self.title = title
+        self.url = url
+        self.description = description
+        self.author = ""
+        self.published_at = published_at
+        self.thumbnail = ""
+        self.tags = None
+        self.source_name = source_name

@@ -26,8 +26,6 @@ from .collector_task import CollectorTask
 from .zhihu_article import ZhihuArticle
 # 导入知乎关注用户模型
 from .zhihu_following import ZhihuFollowing
-# 导入知乎动态模型
-from .zhihu_activity import ZhihuActivity
 # 导入 Twitter 推文模型
 from .tweet import Tweet
 # 导入基础模型
