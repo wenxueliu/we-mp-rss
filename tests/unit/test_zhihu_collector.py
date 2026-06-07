@@ -4,6 +4,11 @@ from unittest.mock import MagicMock, patch, PropertyMock
 
 from collectors.framework.enums import SyncType, CollectorStatus
 from collectors.framework.base import SyncResult, BaseCollector
+from collectors.zhihu.collector import (
+    ZHIHU_AUTH_EXPIRED_MSG,
+    ZHIHU_TOKEN_MISSING_MSG,
+    ZhihuCollector,
+)
 
 
 class TestZhihuAdapter(unittest.TestCase):
@@ -134,6 +139,112 @@ class TestWxCollectorSkeleton(unittest.TestCase):
     def test_wx_collector_extends_base(self):
         """WxCollector 应继承 BaseCollector"""
         self.assertTrue(issubclass(BaseCollector, object))  # Base sanity check
+
+
+class TestZhihuCollectorErrorMessages(unittest.TestCase):
+    """UT-FW-016~018: ZhihuCollector.sync() 错误信息友好化
+
+    覆盖修复的两类失败：
+    1) 未配置当前用户 token → 返回 ZHIHU_TOKEN_MISSING_MSG
+    2) 401/403 鉴权失败 → 返回 ZHIHU_AUTH_EXPIRED_MSG
+    3) _run_autocli 正确检测 401 并设置 _last_auth_error
+    """
+
+    def setUp(self):
+        self.collector = ZhihuCollector()
+
+    def test_sync_unconfigured_token_returns_actionable_message(self):
+        """UT-FW-016: 未配置 token 时，error_message 引导用户去配置"""
+        # 模拟：cfg 无 token，DB 也无 ZhihuFollowing 记录
+        with patch("collectors.zhihu.collector.cfg") as mock_cfg, \
+             patch("collectors.zhihu.collector.DB") as mock_db_cls:
+            mock_cfg.get.return_value = ""  # cfg 中没配
+
+            mock_session = MagicMock()
+            mock_session.query.return_value.first.return_value = None  # DB 也没记录
+            mock_db_cls.get_session.return_value = mock_session
+
+            result = self.collector.sync(SyncType.INCREMENTAL)
+
+        self.assertEqual(result.status, CollectorStatus.ERROR)
+        self.assertEqual(result.error_message, ZHIHU_TOKEN_MISSING_MSG)
+        # 用户能看到的关键词
+        self.assertIn("未配置知乎当前用户 token", result.error_message)
+        self.assertIn("采集配置", result.error_message)
+        self.assertIn("timer_framework.platforms.zhihu.owner_token",
+                      result.error_message)
+
+    def test_sync_auth_error_returns_login_expired_message(self):
+        """UT-FW-017: 401 鉴权失败时，error_message 提示「登录态过期」"""
+        with patch("collectors.zhihu.collector.cfg") as mock_cfg, \
+             patch("collectors.zhihu.collector.DB") as mock_db_cls, \
+             patch.object(ZhihuCollector, "_run_autocli") as mock_run_autocli:
+            # cfg 中有合法 token
+            mock_cfg.get.return_value = "owner-token-xxx"
+
+            # _get_current_user_token 通过 DB 拿（任意非空）
+            mock_session = MagicMock()
+            mock_query = MagicMock()
+            mock_query.first.return_value = MagicMock()  # 非空 record
+            mock_session.query.return_value = mock_query
+            mock_db_cls.get_session.return_value = mock_session
+
+            # _run_autocli 返回 {} 模拟 autocli 401 后的空解析结果，
+            # 但 _last_auth_error 已被设置
+            def fake_run_autocli(args):
+                self.collector._last_auth_error = ZHIHU_AUTH_EXPIRED_MSG
+                return {}
+            mock_run_autocli.side_effect = fake_run_autocli
+
+            result = self.collector.sync(SyncType.INCREMENTAL)
+
+        self.assertEqual(result.status, CollectorStatus.ERROR)
+        self.assertEqual(result.error_message, ZHIHU_AUTH_EXPIRED_MSG)
+        self.assertIn("登录态已过期", result.error_message)
+        # 401 状态应被消费，sync 退出后清零
+        self.assertIsNone(self.collector._last_auth_error)
+
+    def test_run_autocli_detects_401_and_sets_flag(self):
+        """UT-FW-018: _run_autocli 命中 401 → 设置 _last_auth_error 并返回 {}"""
+        self.collector._last_auth_error = None  # 重置
+
+        with patch("collectors.zhihu.collector.run_autocli") as mock_run_autocli:
+            mock_run_autocli.return_value = (
+                1,  # returncode != 0
+                "",
+                "401 Client Error: Authorization Required for url: https://www.zhihu.com/api/v4/members/me/followees",
+            )
+            result = self.collector._run_autocli(["zhihu", "following", "x"])
+
+        self.assertEqual(result, {})
+        self.assertEqual(self.collector._last_auth_error, ZHIHU_AUTH_EXPIRED_MSG)
+
+    def test_run_autocli_non_auth_error_does_not_set_flag(self):
+        """UT-FW-019: 非 401 错误（500 / timeout）不应触发登录态提示"""
+        self.collector._last_auth_error = None
+
+        with patch("collectors.zhihu.collector.run_autocli") as mock_run_autocli:
+            mock_run_autocli.return_value = (1, "", "500 Internal Server Error")
+            result = self.collector._run_autocli(["zhihu", "activities", "x"])
+
+        self.assertEqual(result, {})
+        self.assertIsNone(self.collector._last_auth_error)
+
+    def test_sync_resets_auth_flag_at_start(self):
+        """UT-FW-020: 上一轮的 401 状态不应泄漏到下一轮 sync()"""
+        self.collector._last_auth_error = "上一轮的脏状态"
+
+        with patch("collectors.zhihu.collector.cfg") as mock_cfg, \
+             patch("collectors.zhihu.collector.DB") as mock_db_cls:
+            mock_cfg.get.return_value = ""  # 这轮触发 token missing
+            mock_session = MagicMock()
+            mock_session.query.return_value.first.return_value = None
+            mock_db_cls.get_session.return_value = mock_session
+
+            result = self.collector.sync(SyncType.INCREMENTAL)
+
+        # 应该返回 token missing 错误，而不是上一轮的脏 401
+        self.assertEqual(result.error_message, ZHIHU_TOKEN_MISSING_MSG)
 
 
 if __name__ == "__main__":

@@ -14,8 +14,13 @@ retry 触发条件（与 FQA 描述对齐）：
 不做 stderr 内容分类：retry 真实错误（如 cookie 过期、rate limit）
 的代价是几次额外重试 + 7s 延迟，远小于「瞬时 flake 误判 NO_MORE
 导致整个 folder/page 漏数据」的代价。
+
+不过 401/403 是持久错误，重试无意义。`is_auth_error()` 帮助调用方
+判断是否需要走「登录态过期」友好提示分支（不短路 retry，由调用方
+自行决定如何处理；当前 zhihu collector 选择仅打更清楚的日志）。
 """
 import logging
+import re
 import subprocess
 import time
 from typing import Tuple
@@ -26,6 +31,33 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_TIMEOUT = 120
 DEFAULT_BACKOFF_BASE = 1.0  # 1+2+4 = 7s 兜底窗口
+
+# 401/403 鉴权错误识别。匹配：
+#   - `401 Client Error: Authorization Required for url: ...`
+#   - `403 Client Error: Forbidden for url: ...`
+#   - `HTTP Error 401: Unauthorized`
+#   - 单独的 `401 Unauthorized` / `Authorization Required`
+_AUTH_ERROR_PATTERN = re.compile(
+    r"(401|403)\s+(Client\s+)?Error|Authorization\s+Required|Unauthorized|HTTP\s+Error\s+(401|403)",
+    re.IGNORECASE,
+)
+
+
+def is_auth_error(stderr: str) -> bool:
+    """判断 autocli 错误输出是否包含 401/403 鉴权失败。
+
+    401/403 是持久错误（cookie/token 过期），retry 无意义。
+    调用方可用此函数决定是否给出「登录态过期」友好提示。
+
+    Args:
+        stderr: autocli 子进程返回的 stderr（或 stdout），字符串。
+
+    Returns:
+        True 表示错误是鉴权失败，False 表示其他错误或无错误。
+    """
+    if not stderr:
+        return False
+    return bool(_AUTH_ERROR_PATTERN.search(stderr))
 
 
 def run_autocli(

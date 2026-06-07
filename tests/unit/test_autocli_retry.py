@@ -6,7 +6,7 @@ import subprocess
 import unittest
 from unittest.mock import MagicMock, patch
 
-from collectors.framework.autocli import run_autocli
+from collectors.framework.autocli import is_auth_error, run_autocli
 
 
 class TestRunAutocliSuccess(unittest.TestCase):
@@ -152,6 +152,52 @@ class TestRunAutocliFatalErrors(unittest.TestCase):
             self.assertIn("not found", err)
             self.assertEqual(mock_run.call_count, 1)
             mock_sleep.assert_not_called()
+
+
+class TestIsAuthError(unittest.TestCase):
+    """is_auth_error() 帮助函数 — 识别 401/403 鉴权失败
+
+    这些用例对应生产库 collector_sync_metadata 里 zhihu 失败记录
+    的真实 stderr 模式（`401 Client Error: Authorization Required`），
+    是 zhihu collector 决定返回「登录态过期」友好提示的依据。
+    """
+
+    def test_401_client_error_authorization_required(self):
+        """匹配：401 Client Error: Authorization Required for url: ..."""
+        stderr = (
+            "401 Client Error: Authorization Required for url: "
+            "https://www.zhihu.com/api/v4/members/me/followees?limit=20&offset=0"
+        )
+        self.assertTrue(is_auth_error(stderr))
+
+    def test_403_client_error_forbidden(self):
+        """匹配：403 Client Error: Forbidden ..."""
+        self.assertTrue(is_auth_error("403 Client Error: Forbidden for url: https://x"))
+
+    def test_http_error_401(self):
+        """匹配：HTTP Error 401: Unauthorized"""
+        self.assertTrue(is_auth_error("HTTP Error 401: Unauthorized"))
+
+    def test_plain_401_unauthorized_keyword(self):
+        """匹配：仅 401 + Unauthorized 关键词"""
+        self.assertTrue(is_auth_error("401 Unauthorized"))
+
+    def test_unrelated_error_returns_false(self):
+        """非鉴权错误：429 / 500 / network error 等不应被误判"""
+        self.assertFalse(is_auth_error("429 Too Many Requests"))
+        self.assertFalse(is_auth_error("500 Internal Server Error"))
+        self.assertFalse(is_auth_error("Connection refused"))
+        self.assertFalse(is_auth_error("Tab no longer exists"))
+
+    def test_empty_stderr_returns_false(self):
+        """空字符串 / None 不应报错，应返回 False"""
+        self.assertFalse(is_auth_error(""))
+        self.assertFalse(is_auth_error(None))  # type: ignore[arg-type]
+
+    def test_case_insensitive(self):
+        """大小写不敏感"""
+        self.assertTrue(is_auth_error("AUTHORIZATION REQUIRED"))
+        self.assertTrue(is_auth_error("unauthorized"))
 
 
 if __name__ == "__main__":

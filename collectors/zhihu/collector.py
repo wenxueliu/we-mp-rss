@@ -7,7 +7,7 @@ from typing import Optional
 
 from sqlalchemy.exc import IntegrityError
 
-from collectors.framework.autocli import run_autocli
+from collectors.framework.autocli import is_auth_error, run_autocli
 from collectors.framework.base import BaseCollector, SyncResult
 from collectors.framework.enums import SyncType, CollectorStatus
 from core.models.zhihu_activity import ZhihuActivity
@@ -20,6 +20,21 @@ logger = logging.getLogger(__name__)
 INCREMENTAL_LIMIT = 50
 FULL_LIMIT = 1000
 PAGE_SIZE = 50
+
+# 401/403 鉴权失败的友好提示。BaseCollector.sync() 触发的采集任务会
+# 把该字符串写入 collector_sync_metadata.error_message，前端可据此
+# 区分「账号问题」和「网络/数据问题」。
+ZHIHU_AUTH_EXPIRED_MSG = (
+    "知乎登录态已过期（401/403），请重新登录知乎账号后再试。"
+    "在 Web UI 触发一次「刷新知乎 Cookie」或重新登录即可恢复采集。"
+)
+
+# 未配置当前用户 token 的友好提示。提示用户去哪里配置。
+ZHIHU_TOKEN_MISSING_MSG = (
+    "未配置知乎当前用户 token，采集无法启动。"
+    "请在 [采集配置 → 知乎] 页面填写当前用户 token（个人主页 URL 中的 url_token，"
+    "如 liu-wen-xue），或在配置中设置 cfg.timer_framework.platforms.zhihu.owner_token 后重试。"
+)
 
 
 def _strip_ansi(text: str) -> str:
@@ -36,17 +51,37 @@ class ZhihuCollector(BaseCollector):
 
     source = "zhihu"
 
+    def __init__(self) -> None:
+        # 最近一次 `_run_autocli` 是否命中 401/403 鉴权失败。
+        # sync() 在调用 fetch_followings() 之后会检查此字段，
+        # 若被设置则把 ZHIHU_AUTH_EXPIRED_MSG 写入 error_message，
+        # 让前端明确提示「登录态过期」而不是「关注列表为空」。
+        self._last_auth_error: Optional[str] = None
+
     def _run_autocli(self, args: list[str]) -> dict:
         """执行 autocli 命令并解析 JSON 输出
 
         瞬时 flake（`Tab no longer exists` / `Failed to fetch`）由
         `collectors.framework.autocli.run_autocli` 指数退避重试兜底。
+
+        若 stderr 含 401/403 鉴权失败（cookie 过期），把 ZHIHU_AUTH_EXPIRED_MSG
+        记录到 `self._last_auth_error` 并继续返回 `{}`，由调用方决定如何
+        向上层暴露。注意：401 是持久错误，retry 无意义；当前选择仍走 retry
+        路径（行为不变）以保证和 FQA.md 兜底逻辑一致，仅改进日志与 error_message。
         """
         output = ""
         try:
             returncode, stdout, stderr = run_autocli(args, timeout=60)
             if returncode != 0:
-                logger.error("autocli failed: %s", stderr)
+                if is_auth_error(stderr):
+                    self._last_auth_error = ZHIHU_AUTH_EXPIRED_MSG
+                    logger.error(
+                        "知乎鉴权失败（401/403），请重新登录知乎账号。"
+                        "autocli args=%s | stderr=%s",
+                        args, (stderr or "")[:200].strip() or "(empty)",
+                    )
+                else:
+                    logger.error("autocli failed: %s", stderr)
                 return {}
             output = _strip_ansi(stdout.strip())
             if not output:
@@ -280,7 +315,15 @@ class ZhihuCollector(BaseCollector):
 
         Returns:
             SyncResult: 采集结果
+
+        错误信息约定：
+        - 未配置当前用户 token → ZHIHU_TOKEN_MISSING_MSG（引导用户去配置）
+        - 401/403 鉴权失败 → ZHIHU_AUTH_EXPIRED_MSG（引导用户重新登录）
+        - 其他情况 → 原样返回 `{}` / 空列表，由框架判定为 NO_MORE
         """
+        # 每次 sync 开始时重置鉴权状态，避免上一轮的 401 状态泄漏到本轮
+        self._last_auth_error = None
+
         limit = INCREMENTAL_LIMIT if sync_type == SyncType.INCREMENTAL else FULL_LIMIT
         total_fetched = 0
         new_count = 0
@@ -294,11 +337,28 @@ class ZhihuCollector(BaseCollector):
         if not current_user:
             logger.warning("未配置知乎当前用户 token，跳过采集")
             db.close()
-            return SyncResult(status=CollectorStatus.ERROR, error_message="未配置当前用户 token")
+            return SyncResult(
+                status=CollectorStatus.ERROR,
+                error_message=ZHIHU_TOKEN_MISSING_MSG,
+            )
 
         # 获取关注列表
         followings = self.fetch_followings(user_token=current_user)
         if not followings:
+            # 关注列表为空有三种可能：
+            #   1) 401/403 鉴权失败（cookie 过期）→ _last_auth_error 被设置
+            #   2) 账号真的没有关注任何人（合法空状态）
+            #   3) autocli 暂时性失败（瞬时 flake 已被 retry 兜底）
+            # 区分 1) 与 2)/3)：把 401 显式标成 ERROR + 友好提示。
+            if self._last_auth_error:
+                auth_err = self._last_auth_error
+                self._last_auth_error = None
+                logger.warning("知乎关注列表为空且命中鉴权失败：%s", auth_err)
+                db.close()
+                return SyncResult(
+                    status=CollectorStatus.ERROR,
+                    error_message=auth_err,
+                )
             logger.info("关注列表为空，跳过采集")
             db.close()
             return SyncResult(status=CollectorStatus.NO_MORE, items_fetched=0)
