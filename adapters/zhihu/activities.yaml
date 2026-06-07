@@ -38,9 +38,9 @@ columns: [id, type, title, url, excerpt, voteup_count, comment_count, created_ti
 
 pipeline:
   - navigate: https://www.zhihu.com/people/${{ args.user_token }}/activities
-  # 等待动态列表至少渲染出第一张卡片
+  # 等待页面渲染完成（不强制要求有内容卡片，避免无动态用户卡 daemon 30s）
   - wait:
-      selector: '[class*="ContentItem"], [class*="Activity"], .List-item, a[href*="/question/"], a[href*="/answer/"], a[href*="/p/"]'
+      selector: 'body, [class*="AppHeader"], [class*="Profile"]'
       timeout: 15000
   - evaluate: |
       (() => {

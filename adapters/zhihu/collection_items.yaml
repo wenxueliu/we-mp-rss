@@ -38,7 +38,7 @@ columns: [id, type, title, url, excerpt, voteup_count, comment_count, created_ti
 pipeline:
   - navigate: https://www.zhihu.com/collection/${{ args.collection_id }}
   - wait:
-      selector: '[class*="ContentItem"], .List-item, a[href*="/answer/"], a[href*="/p/"]'
+      selector: 'body, [class*="AppHeader"], [class*="ContentItem"], .List-item'
       timeout: 15000
   - evaluate: |
       (() => {
