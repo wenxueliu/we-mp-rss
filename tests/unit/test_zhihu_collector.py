@@ -154,25 +154,36 @@ class TestZhihuCollectorErrorMessages(unittest.TestCase):
         self.collector = ZhihuCollector()
 
     def test_sync_unconfigured_token_returns_actionable_message(self):
-        """UT-FW-016: 未配置 token 时，error_message 引导用户去配置"""
-        # 模拟：cfg 无 token，DB 也无 ZhihuFollowing 记录
+        """UT-FW-016: 未配置 token 且 whoami 也失败时，error_message 引导用户登录浏览器"""
+        # 模拟：cfg 无 token，DB 也无 ZhihuFollowing 记录，whoami 也拿不到
         with patch("collectors.zhihu.collector.cfg") as mock_cfg, \
-             patch("collectors.zhihu.collector.DB") as mock_db_cls:
+             patch("collectors.zhihu.collector.DB") as mock_db_cls, \
+             patch.object(ZhihuCollector, "_run_autocli") as mock_run_autocli:
             mock_cfg.get.return_value = ""  # cfg 中没配
 
             mock_session = MagicMock()
             mock_session.query.return_value.first.return_value = None  # DB 也没记录
             mock_db_cls.get_session.return_value = mock_session
 
+            # whoami 也返回空（未登录 / daemon 未连）
+            mock_run_autocli.return_value = []
+
             result = self.collector.sync(SyncType.INCREMENTAL)
 
         self.assertEqual(result.status, CollectorStatus.ERROR)
         self.assertEqual(result.error_message, ZHIHU_TOKEN_MISSING_MSG)
-        # 用户能看到的关键词
+        # 用户能看到的关键词（新的引导语）
         self.assertIn("未配置知乎当前用户 token", result.error_message)
-        self.assertIn("采集配置", result.error_message)
+        self.assertIn("浏览器", result.error_message)
+        self.assertIn("登录知乎账号", result.error_message)
         self.assertIn("timer_framework.platforms.zhihu.owner_token",
                       result.error_message)
+        # whoami adapter 确实被调用了
+        called_args = mock_run_autocli.call_args_list
+        whoami_called = any("whoami" in (c.args[0] if c.args else [])
+                            for c in called_args)
+        self.assertTrue(whoami_called,
+                        "_run_autocli 应被调用于 whoami 以从登录态拉取 url_token")
 
     def test_sync_auth_error_returns_login_expired_message(self):
         """UT-FW-017: 401 鉴权失败时，error_message 提示「登录态过期」"""
@@ -235,16 +246,98 @@ class TestZhihuCollectorErrorMessages(unittest.TestCase):
         self.collector._last_auth_error = "上一轮的脏状态"
 
         with patch("collectors.zhihu.collector.cfg") as mock_cfg, \
-             patch("collectors.zhihu.collector.DB") as mock_db_cls:
+             patch("collectors.zhihu.collector.DB") as mock_db_cls, \
+             patch.object(ZhihuCollector, "_run_autocli") as mock_run_autocli:
             mock_cfg.get.return_value = ""  # 这轮触发 token missing
             mock_session = MagicMock()
             mock_session.query.return_value.first.return_value = None
             mock_db_cls.get_session.return_value = mock_session
+            mock_run_autocli.return_value = []  # whoami 失败
 
             result = self.collector.sync(SyncType.INCREMENTAL)
 
         # 应该返回 token missing 错误，而不是上一轮的脏 401
         self.assertEqual(result.error_message, ZHIHU_TOKEN_MISSING_MSG)
+
+    # ── UT-FW-021~023: 三级降级 _get_current_user_token ──
+
+    def test_get_token_whoami_fallback_writes_back_to_db(self):
+        """UT-FW-021: cfg/DB 都没 token 时，whoami 自动从登录态获取并写回 DB"""
+        with patch("collectors.zhihu.collector.cfg") as mock_cfg, \
+             patch("collectors.zhihu.collector.DB") as mock_db_cls, \
+             patch.object(ZhihuCollector, "_run_autocli") as mock_run_autocli:
+            mock_cfg.get.return_value = ""  # cfg 没配
+
+            mock_session = MagicMock()
+            # DB query.first() 返回 None（zhihu_followings 表空）
+            mock_session.query.return_value.first.return_value = None
+            mock_db_cls.get_session.return_value = mock_session
+
+            # whoami 调通：返回当前登录用户
+            mock_run_autocli.return_value = [
+                {"url_token": "liu-wen-xue", "name": "刘文学", "id": "abc123"}
+            ]
+
+            token = self.collector._get_current_user_token(mock_session)
+
+        # 应拿到 whoami 返回的 url_token
+        self.assertEqual(token, "liu-wen-xue")
+        # whoami adapter 被调用
+        mock_run_autocli.assert_called_once()
+        called_args = mock_run_autocli.call_args[0][0]
+        self.assertEqual(called_args, ["zhihu", "whoami", "-f", "json"])
+        # DB 写回：add() 和 commit() 都被调用
+        mock_session.add.assert_called_once()
+        mock_session.commit.assert_called_once()
+        # 写入的记录 owner_token 应该是 whoami 拿到的
+        written_record = mock_session.add.call_args[0][0]
+        self.assertEqual(written_record.owner_token, "liu-wen-xue")
+        self.assertEqual(written_record.url_token, "liu-wen-xue")
+
+    def test_get_token_whoami_fallback_does_not_overwrite_existing(self):
+        """UT-FW-022: DB 已有 owner_token 时，whoami 不会被写回（避免污染）"""
+        with patch("collectors.zhihu.collector.cfg") as mock_cfg, \
+             patch("collectors.zhihu.collector.DB") as mock_db_cls, \
+             patch.object(ZhihuCollector, "_run_autocli") as mock_run_autocli:
+            mock_cfg.get.return_value = ""  # cfg 没配
+
+            mock_session = MagicMock()
+            # DB query.first() 返回已有的 record（已有 owner_token）
+            existing = MagicMock()
+            existing.owner_token = "existing-owner"
+            mock_session.query.return_value.first.return_value = existing
+            mock_db_cls.get_session.return_value = mock_session
+
+            # 如果走到了 whoami 分支（不应该），也返回有效结果
+            mock_run_autocli.return_value = [
+                {"url_token": "should-not-be-used", "name": "x"}
+            ]
+
+            token = self.collector._get_current_user_token(mock_session)
+
+        # 命中 #2（DB 兜底），不走 whoami
+        self.assertEqual(token, "existing-owner")
+        mock_run_autocli.assert_not_called()
+        mock_session.add.assert_not_called()
+
+    def test_get_token_whoami_returns_empty_when_daemon_unreachable(self):
+        """UT-FW-023: whoami 拿不到结果时（daemon 失败 / 未登录），返回 None 不崩"""
+        with patch("collectors.zhihu.collector.cfg") as mock_cfg, \
+             patch("collectors.zhihu.collector.DB") as mock_db_cls, \
+             patch.object(ZhihuCollector, "_run_autocli") as mock_run_autocli:
+            mock_cfg.get.return_value = ""
+            mock_session = MagicMock()
+            mock_session.query.return_value.first.return_value = None
+            mock_db_cls.get_session.return_value = mock_session
+
+            # whoami 抛出异常（daemon 未启动 / 浏览器没启 / 扩展没连）
+            mock_run_autocli.side_effect = RuntimeError("daemon unreachable")
+
+            token = self.collector._get_current_user_token(mock_session)
+
+        self.assertIsNone(token)
+        # 失败时不应该写 DB
+        mock_session.add.assert_not_called()
 
 
 if __name__ == "__main__":

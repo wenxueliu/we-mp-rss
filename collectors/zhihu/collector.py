@@ -29,11 +29,16 @@ ZHIHU_AUTH_EXPIRED_MSG = (
     "在 Web UI 触发一次「刷新知乎 Cookie」或重新登录即可恢复采集。"
 )
 
-# 未配置当前用户 token 的友好提示。提示用户去哪里配置。
+# 未配置当前用户 token 的友好提示。
+# 优先级：cfg → DB → 自动从登录态获取。
+# 若全部失败，告诉用户登录浏览器即可，采集器会自动从登录态拉取 url_token。
 ZHIHU_TOKEN_MISSING_MSG = (
-    "未配置知乎当前用户 token，采集无法启动。"
-    "请在 [采集配置 → 知乎] 页面填写当前用户 token（个人主页 URL 中的 url_token，"
-    "如 liu-wen-xue），或在配置中设置 cfg.timer_framework.platforms.zhihu.owner_token 后重试。"
+    "未配置知乎当前用户 token 且无法从浏览器登录态自动获取，采集无法启动。"
+    "请在浏览器中登录知乎账号（任意 Chrome profile，"
+    "只要 autocli daemon 能连到的那个），采集器会在下次轮询时自动从登录态"
+    "获取当前用户（zhihu/whoami adapter），无需手动配置。"
+    "如需手动指定，编辑 config.yaml 设置 "
+    "cfg.timer_framework.platforms.zhihu.owner_token（值为 url_token，如 liu-wen-xue）。"
 )
 
 
@@ -393,16 +398,54 @@ class ZhihuCollector(BaseCollector):
         )
 
     def _get_current_user_token(self, db) -> Optional[str]:
-        """获取当前登录用户的 token"""
-        #优先从配置读取（路径：timer_framework.platforms.zhihu.owner_token）
+        """获取当前登录用户的 token（三级降级）
+
+        1) cfg.timer_framework.platforms.zhihu.owner_token（运维手动指定）
+        2) zhihu_followings 表首行的 owner_token（之前的采集历史）
+        3) 自动从浏览器登录态获取：调 autocli zhihu whoami 拿 url_token
+           （复用 Playwright/Chrome 里的 z_c0 session cookie）。
+           拿到后写回 zhihu_followings 缓存一份，下次直接走 #2。
+
+        返回：url_token（个人主页 URL 中 /people/ 后面的部分），失败返回 None。
+        """
+        # 1) 配置
         token = cfg.get("timer_framework.platforms.zhihu.owner_token", "")
         if token:
             return token
-        # 备用：从 zhihu_followings 表查询已保存的关注关系
+        # 2) DB 兜底
         record = db.query(ZhihuFollowing).first()
-        if record:
+        if record and record.owner_token:
             return record.owner_token
-        return None
+        # 3) 自动从浏览器登录态获取
+        try:
+            data = self._run_autocli(["zhihu", "whoami", "-f", "json"])
+        except Exception as e:
+            logger.warning("自动获取知乎当前用户失败: %s", e)
+            return None
+        if not isinstance(data, list) or not data:
+            return None
+        url_token = (data[0].get("url_token") or "").strip()
+        if not url_token:
+            return None
+        # 写回 zhihu_followings 当 owner_token 缓存，下次命中 #2
+        # 注意：仅当表里完全没 owner_token 时才写，避免污染已有数据
+        existing = db.query(ZhihuFollowing).first()
+        if existing is None:
+            cache_record = ZhihuFollowing(
+                id=f"__self__:{url_token}",
+                owner_token=url_token,
+                url_token=url_token,
+                name=data[0].get("name", ""),
+                headline="auto-detected from browser session",
+            )
+            db.add(cache_record)
+            try:
+                db.commit()
+                logger.info("已从浏览器登录态自动写入 owner_token=%s", url_token)
+            except Exception as e:
+                logger.warning("缓存 owner_token 失败（不影响本次采集）: %s", e)
+                db.rollback()
+        return url_token
 
     def _fetch_user_activities_with_limit(
         self,

@@ -1,0 +1,35 @@
+site: zhihu
+name: whoami
+description: 自动检测当前登录用户
+domain: www.zhihu.com
+strategy: public
+browser: true
+
+args: {}
+
+columns: [url_token, name, source]
+
+pipeline:
+  - navigate: https://www.zhihu.com/api/v4/me
+  - wait:
+      selector: 'body'
+      timeout: 15000
+  - evaluate: |
+      (() => {
+        const txt = (document.body.textContent || '').trim();
+        try {
+          const data = JSON.parse(txt);
+          if (data && data.url_token) {
+            return [{
+              url_token: data.url_token,
+              name: data.name || '',
+              source: 'api_v4_me',
+            }];
+          }
+        } catch (e) {}
+        return [{
+          url_token: '',
+          name: '',
+          source: 'parse_fail: ' + txt.substring(0, 100),
+        }];
+      })()
