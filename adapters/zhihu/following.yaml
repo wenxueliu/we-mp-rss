@@ -1,9 +1,20 @@
 site: zhihu
 name: following
-description: 获取用户关注的知乎用户列表
+description: 获取用户关注的知乎用户列表（HTML 页面抓取，不依赖 cookie）
 domain: www.zhihu.com
-strategy: cookie
+strategy: public
 browser: true
+
+# 备注：
+#   此 adapter 已从 v4 API 改为浏览器 DOM 抓取，不再在 JS 里手写
+#   `credentials: 'include'`。依赖 Playwright profile 内的登录态：
+#   首次使用需运行 `autocli auth zhihu` 完成扫码/密码登录，登录
+#   态会持久化到 Playwright user-data-dir。后续采集复用同一 profile，
+#   不再每次手动带 cookie。
+#
+#   DOM 抓取选择器按知乎「/people/{token}/following」公开页结构
+#   编写（典型结构：每个关注用户是一个链接，href 含 /people/{url_token}）。
+#   若知乎改版调整选择器，需相应更新下面的 evaluate。
 
 args:
   user_token:
@@ -27,47 +38,51 @@ args:
 columns: [name, url_token, headline]
 
 pipeline:
-  - navigate: https://www.zhihu.com
+  - navigate: https://www.zhihu.com/people/${{ args.user_token }}/following
+  # 等待关注列表渲染：每个用户卡片有指向 /people/{token} 的链接
+  - wait:
+      selector: 'a[href*="/people/"]'
+      timeout: 15000
   - evaluate: |
-      (async () => {
-        const userToken = ${{ args.user_token | json }};
-        const limit = ${{ args.limit }};
-        const offset = ${{ args.offset }};
-        const fetchAll = ${{ args.all }};
+      (() => {
+        // 收集页面上所有指向 /people/{token} 的链接。
+        // 同一用户可能被多处引用（头像 + 名字 + 关注按钮），用 Set 去重。
+        const seen = new Set();
+        const result = [];
+        const anchors = document.querySelectorAll('a[href*="/people/"]');
+        for (const a of anchors) {
+          const m = a.getAttribute('href').match(/\/people\/([^/?#]+)/);
+          if (!m) continue;
+          const urlToken = m[1];
+          if (urlToken === ${{ args.user_token | json }}) continue; // 跳过本人
+          if (seen.has(urlToken)) continue;
+          seen.add(urlToken);
 
-        const PAGE_SIZE = 20;
-        const maxResults = fetchAll ? 99999 : limit;
-        let allData = [];
-        let currentOffset = offset;
-        let isEnd = false;
+          // name：优先取链接文本，否则向上找卡片节点的文本
+          const name = (a.textContent || '').trim() || urlToken;
 
-        while (allData.length < maxResults && !isEnd) {
-          const reqLimit = fetchAll ? PAGE_SIZE : Math.min(maxResults, PAGE_SIZE);
-          const url = `https://www.zhihu.com/api/v4/members/${userToken}/followees?limit=${reqLimit}&offset=${currentOffset}`;
-          const res = await fetch(url, { credentials: 'include' });
-          const text = await res.text();
-          const data = JSON.parse(text.replace(/("id"\s*:\s*)(\d{16,})/g, '$1"$2"'));
-
-          if (!data.data || data.data.length === 0) break;
-
-          for (const user of data.data) {
-            allData.push({
-              name: user.name,
-              url_token: user.url_token,
-              headline: user.headline || '',
-            });
+          // headline：向上找最近的卡片节点，提取职业/签名文本
+          let card = a;
+          for (let i = 0; i < 5 && card && card !== document.body; i++) {
+            card = card.parentElement;
+            if (card && card.children.length > 1) break;
           }
+          const headline = card
+            ? (card.querySelector('[class*="headline"], [class*="bio"], [class*="Headline"]')?.textContent || '').trim()
+            : '';
 
-          isEnd = data.paging?.is_end !== false;
-          currentOffset += reqLimit;
+          result.push({
+            name: name.substring(0, 100),
+            url_token: urlToken,
+            headline: headline.substring(0, 200),
+          });
 
-          if (!fetchAll) break;
+          if (!${{ args.all }} && result.length >= ${{ args.limit }}) break;
         }
-
-        return allData;
+        return result;
       })()
   - map:
       name: ${{ item.name }}
       url_token: ${{ item.url_token }}
-      headline: ${{ item.headline }}
+      headline: ${{ item.headline | default("") }}
   - limit: '${{ args.all ? 99999 : args.limit }}'

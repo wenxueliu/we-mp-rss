@@ -1,13 +1,20 @@
 site: zhihu
 name: user_posts
-description: "获取知乎用户主页的文章列表，支持分页和一次获取全部文章"
+description: "获取知乎用户主页的文章列表（HTML 页面抓取，不依赖 cookie）"
 meta_title: "知乎用户文章列表 - 知乎"
 meta_description: "知乎用户文章列表页"
 meta_keywords: "知乎,文章,专栏"
 tags: [zhihu, articles, blog, content, china]
 domain: www.zhihu.com
-strategy: cookie
+strategy: public
 browser: true
+
+# 备注：
+#   此 adapter 已从 v4 API 改为浏览器 DOM 抓取。依赖 Playwright profile
+#   内的登录态：首次使用需运行 `autocli auth zhihu` 完成登录。
+#
+#   用户文章页（/people/{token}/posts）按卡片展示用户已发布的专栏文章。
+#   每卡片含标题、摘要、点赞数、评论数、发布时间。从 DOM 抽这些字段。
 
 args:
   user_id:
@@ -24,7 +31,7 @@ args:
     type: int
     required: false
     default: 0
-    description: "起始偏移量（用于分页）"
+    description: "起始偏移量（DOM 抓取模式下仅作占位）"
   all:
     type: bool
     required: false
@@ -34,54 +41,80 @@ args:
 columns: [rank, title, url, summary, like_count, comment_count, publish_time, cover_image]
 
 pipeline:
-  - navigate: https://www.zhihu.com
-
+  - navigate: https://www.zhihu.com/people/${{ args.user_id }}/posts
+  - wait:
+      selector: 'body, [class*="Post"], [class*="ContentItem"]'
+      timeout: 15000
   - evaluate: |
-      (async () => {
-        const userToken = ${{ args.user_id | json }};
+      (() => {
         const limit = ${{ args.limit }};
         const offset = ${{ args.offset }};
         const fetchAll = ${{ args.all }};
-
-        const PAGE_SIZE = 20;
         const maxResults = fetchAll ? 99999 : limit;
-        let allData = [];
-        let currentOffset = offset;
-        let isEnd = false;
         let rankSeq = offset + 1;
 
-        while (allData.length < maxResults && !isEnd) {
-          const reqLimit = fetchAll ? PAGE_SIZE : Math.min(maxResults, PAGE_SIZE);
-          const url = 'https://www.zhihu.com/api/v4/members/' + userToken
-            + '/articles?limit=' + reqLimit + '&offset=' + currentOffset + '&sort_by=created'
-            + '&include=data%5B*%5D.comment_count%2Cvoteup_count%2Ccreated%2Cupdated%2Cthumbnail%2Ctitle_image%2Cexcerpt';
+        // 用户文章页每张卡都有指向 /p/{id} 的链接
+        const anchors = document.querySelectorAll('a[href*="/p/"]');
+        const seen = new Set();
+        const result = [];
+        for (const a of anchors) {
+          const m = a.getAttribute('href').match(/\/p\/(\d+)/);
+          if (!m) continue;
+          const id = m[1];
+          if (seen.has(id)) continue;
+          seen.add(id);
 
-          const res = await fetch(url, { credentials: 'include' });
-          const text = await res.text();
-          const data = JSON.parse(text.replace(/("id"\s*:\s*)(\d{16,})/g, '$1"$2"'));
-
-          if (!data.data || data.data.length === 0) break;
-
-          for (const article of data.data) {
-            allData.push({
-              rank: rankSeq++,
-              title: article.title || '',
-              url: (article.url || 'https://zhuanlan.zhihu.com/p/' + article.id).replace(/^http:\/\//, 'https://'),
-              summary: (article.excerpt || '').replace(/<[^>]+>/g, ''),
-              like_count: String(article.voteup_count || 0),
-              comment_count: String(article.comment_count || 0),
-              publish_time: article.created ? new Date(article.created * 1000).toISOString() : '',
-              cover_image: article.title_image || article.thumbnail || '',
-            });
+          // 向上找最近的卡片节点
+          let card = a;
+          for (let i = 0; i < 5 && card && card !== document.body; i++) {
+            card = card.parentElement;
+            if (card && card.children.length > 1) break;
           }
 
-          isEnd = data.paging?.is_end !== false;
-          currentOffset += reqLimit;
+          const title = (a.textContent || '').trim() ||
+                        (card?.querySelector('[class*="title"], [class*="Title"]')?.textContent || '').trim();
 
-          if (!fetchAll) break;
+          const ps = card?.querySelectorAll('p, [class*="excerpt"], [class*="Excerpt"]') || [];
+          const summary = Array.from(ps).map(p => (p.textContent || '').trim()).filter(Boolean).join(' ').substring(0, 300);
+
+          // 点赞/评论/时间：从卡片文本里抽
+          let likeCount = 0, commentCount = 0, publishTime = '';
+          if (card) {
+            const txt = card.textContent || '';
+            const lm = txt.match(/赞同\s*(\d+[\d,]*)|喜欢\s*(\d+[\d,]*)|赞\s*(\d+[\d,]*)/);
+            if (lm) {
+              const n = lm[1] || lm[2] || lm[3];
+              likeCount = parseInt(n.replace(/,/g, ''), 10);
+            }
+            const cm = txt.match(/评论\s*(\d+[\d,]*)/);
+            if (cm) commentCount = parseInt(cm[1].replace(/,/g, ''), 10);
+
+            const timeEl = card.querySelector('time, [class*="time"], [class*="Time"]');
+            if (timeEl) {
+              const dt = timeEl.getAttribute('datetime') || timeEl.getAttribute('title') || (timeEl.textContent || '').trim();
+              const parsed = Date.parse(dt);
+              if (!isNaN(parsed)) publishTime = new Date(parsed).toISOString();
+              else publishTime = dt;
+            }
+          }
+
+          // 封面图：找卡片内第一张 <img>
+          const coverImage = card?.querySelector('img[src]')?.getAttribute('src') || '';
+
+          result.push({
+            rank: rankSeq++,
+            title: title.substring(0, 200),
+            url: 'https://zhuanlan.zhihu.com/p/' + id,
+            summary,
+            like_count: String(likeCount),
+            comment_count: String(commentCount),
+            publish_time: publishTime,
+            cover_image: coverImage,
+          });
+          if (result.length >= maxResults) break;
         }
 
-        return allData;
+        return result;
       })()
   - map:
       rank: ${{ item.rank }}

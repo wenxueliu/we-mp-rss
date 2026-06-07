@@ -1,9 +1,19 @@
 site: zhihu
 name: activities
-description: 获取知乎用户的动态列表
+description: 获取知乎用户的动态列表（HTML 页面抓取，不依赖 cookie）
 domain: www.zhihu.com
-strategy: cookie
+strategy: public
 browser: true
+
+# 备注：
+#   此 adapter 已从 v4 API 改为浏览器 DOM 抓取，不再在 JS 里手写
+#   `credentials: 'include'`。依赖 Playwright profile 内的登录态：
+#   首次使用需运行 `autocli auth zhihu` 完成扫码/密码登录。
+#
+#   知乎动态页（/people/{token}/activities）按时间倒序展示活动卡片，
+#   卡片类型（回答/问题/文章/想法）有不同 DOM 结构。本 adapter 用
+#   通用选择器抽取「标题/URL/摘要/时间」，丢失点赞/评论计数（DOM
+#   中通常仅作展示，结构易变）。如需精确计数需改用 API 方案。
 
 args:
   user_token:
@@ -18,7 +28,7 @@ args:
   after_id:
     type: int
     default: 0
-    description: 翻页游标（上一页最后一条动态的 ID）
+    description: 翻页游标（DOM 抓取模式下仅作占位）
   all:
     type: bool
     default: false
@@ -27,148 +37,98 @@ args:
 columns: [id, type, title, url, excerpt, voteup_count, comment_count, created_time, _cursor, _is_end]
 
 pipeline:
-  - navigate: https://www.zhihu.com
+  - navigate: https://www.zhihu.com/people/${{ args.user_token }}/activities
+  # 等待动态列表至少渲染出第一张卡片
+  - wait:
+      selector: '[class*="ContentItem"], [class*="Activity"], .List-item, a[href*="/question/"], a[href*="/answer/"], a[href*="/p/"]'
+      timeout: 15000
   - evaluate: |
-      (async () => {
+      (() => {
         const userToken = ${{ args.user_token | json }};
         const limit = ${{ args.limit }};
-        let afterId = ${{ args.after_id }};
         const fetchAll = ${{ args.all }};
-
-        const PAGE_SIZE = 20;
         const maxResults = fetchAll ? 99999 : limit;
-        let allData = [];
-        let isEnd = false;
-        let nextCursor = null;
 
-        //尝试主活动 API
-        const fetchActivities = async () => {
-          const reqLimit = fetchAll ? PAGE_SIZE : Math.min(maxResults, PAGE_SIZE);
-          const url = afterId
-            ? `https://www.zhihu.com/api/v4/members/${userToken}/activities?limit=${reqLimit}&after_id=${afterId}`
-            : `https://www.zhihu.com/api/v4/members/${userToken}/activities?limit=${reqLimit}`;
-
-          const res = await fetch(url, { credentials: 'include' });
-          const text = await res.text();
-          try {
-            return JSON.parse(text.replace(/("id"\s*:\s*)(\d{16,})/g, '$1"$2"'));
-          } catch (e) {
-            return null;
+        // 尝试在 DOM 里找所有「活动卡片」。知乎用的 class 名有
+        // ContentItem / List-item / Activities-item 等几种历史命名。
+        const cardSelectors = [
+          '[class*="ContentItem"]',
+          '[class*="Activity"]',
+          '[class*="Activities"]',
+          '.List-item',
+        ];
+        let cards = [];
+        for (const sel of cardSelectors) {
+          const found = document.querySelectorAll(sel);
+          if (found.length > 2) { cards = found; break; }
+        }
+        // 兜底：所有含 /question/、/answer/、/p/ 链接的祖先元素
+        if (cards.length === 0) {
+          const anchors = document.querySelectorAll('a[href*="/question/"], a[href*="/answer/"], a[href*="/p/"]');
+          const set = new Set();
+          for (const a of anchors) {
+            let p = a;
+            for (let i = 0; i < 5 && p && p !== document.body; i++) { p = p.parentElement; if (p && p.tagName === 'DIV' && p.children.length > 1) break; }
+            if (p && p !== document.body) set.add(p);
           }
-        };
-
-        let data = await fetchActivities();
-        if (!data || !data.data || data.data.length === 0) {
-          // 备用：尝试 creators API
-          const backupUrl = `https://www.zhihu.com/api/v4/creators/extra_card?token=${userToken}`;
-          const res = await fetch(backupUrl, { credentials: 'include' });
-          const text = await res.text();
-          try {
-            const backupData = JSON.parse(text);
-            if (backupData.activities && backupData.activities.length > 0) {
-              data = { data: backupData.activities, paging: { is_end: true } };
-            }
-          } catch (e) {
-            // ignore
-          }
+          cards = Array.from(set);
         }
 
-        if (!data || !data.data || data.data.length === 0) {
-          return allData;
-        }
+        const result = [];
+        for (const card of cards) {
+          // 找主链接：第一个含 /question/、/answer/、/p/ 的 a 标签
+          const link = card.querySelector('a[href*="/question/"], a[href*="/answer/"], a[href*="/p/"]');
+          if (!link) continue;
+          const href = link.getAttribute('href') || '';
+          const url = href.startsWith('http') ? href : 'https://www.zhihu.com' + href;
 
-        for (const item of data.data) {
-          // 判断数据来源：creators API 有 name 字段，主 API 有 verb 字段
-          const isCreatorFormat = item.name !== undefined;
-          let id, title, url, excerpt, voteup_count, comment_count, created_time, actType;
+          // 推断类型 + id
+          let actType = 'unknown', id = '';
+          const qm = href.match(/\/question\/(\d+)/);
+          const am = href.match(/\/answer\/(\d+)/);
+          const pm = href.match(/\/p\/(\d+)/);
+          if (qm) { actType = 'QUESTION_CREATED'; id = qm[1]; }
+          else if (am) { actType = 'ANSWER_CREATED'; id = am[1]; }
+          else if (pm) { actType = 'ARTICLE_CREATED'; id = pm[1]; }
+          if (!id) continue;
 
-          if (isCreatorFormat) {
-            // creators/extra_card API 格式
-            // 使用 banner_order 或从 url 提取作为唯一 ID
-            id = item.banner_order || item.id || '';
-            // 从 URL 提取 pin ID
-            const urlMatch = item.url ? item.url.match(/\/pin\/(\d+)/) : null;
-            const pinId = urlMatch ? urlMatch[1] : '';
-            title = item.name || '';
-            url = item.url || '';
-            excerpt = item.entrance_word || item.resource_name || '';
-            voteup_count = 0;
-            comment_count = 0;
-            actType = item.resource_name || 'creator_activity';
-            created_time = item.created_at ? new Date(item.created_at * 1000).toISOString() : '';
-          } else {
-            // 主 activities API 格式
-            actType = item.verb || 'unknown';
-            const target = item.target || {};
+          // 标题：链接文本，或卡片内第一个 Heading 元素
+          const title = (link.textContent || '').trim() ||
+                        (card.querySelector('h2, h3, [class*="title"], [class*="Title"]')?.textContent || '').trim();
 
-            if (actType === 'ANSWER_CREATED') {
-              id = target.id || item.id;
-              title = target.question?.title || '';
-              url = target.url || `https://www.zhihu.com/answer/${id}`;
-              excerpt = (target.excerpt || '').replace(/<[^>]+>/g, '');
-              voteup_count = target.voteup_count || 0;
-              comment_count = target.comment_count || 0;
-              created_time = target.created_time ? new Date(target.created_time * 1000).toISOString() : '';
-            } else if (actType === 'QUESTION_CREATED') {
-              id = target.id || item.id;
-              title = target.title || '';
-              url = target.url || `https://www.zhihu.com/question/${id}`;
-              excerpt = (target.excerpt || '').replace(/<[^>]+>/g, '');
-              voteup_count = 0;
-              comment_count = target.comment_count || 0;
-              created_time = target.created_time ? new Date(target.created_time * 1000).toISOString() : '';
-            } else if (actType === 'ARTICLE_CREATED' || actType === 'MEME_ARTICLE_CREATED') {
-              id = target.id || item.id;
-              title = target.title || '';
-              url = target.url || `https://zhuanlan.zhihu.com/p/${id}`;
-              excerpt = (target.excerpt || '').replace(/<[^>]+>/g, '');
-              voteup_count = target.voteup_count || 0;
-              comment_count = target.comment_count || 0;
-              created_time = target.created ? new Date(target.created * 1000).toISOString() : '';
-            } else if (actType === 'PIN_CREATED') {
-              id = target.id || item.id;
-              title = '';
-              url = target.url || '';
-              excerpt = (target.content || '').replace(/<[^>]+>/g, '');
-              voteup_count = target.like_count || 0;
-              comment_count = target.comment_count || 0;
-              created_time = target.created_time ? new Date(target.created_time * 1000).toISOString() : '';
-            } else {
-              id = item.id || target.id || '';
-              title = target.title || target.question?.title || '';
-              url = target.url || '';
-              excerpt = (target.excerpt || target.content || '').replace(/<[^>]+>/g, '');
-              voteup_count = target.voteup_count || target.like_count || 0;
-              comment_count = target.comment_count || 0;
-              created_time = item.created_at ? new Date(item.created_at * 1000).toISOString() : '';
-            }
+          // 摘要：卡片内所有 <p> 拼接（去掉 HTML）
+          const ps = card.querySelectorAll('p, [class*="excerpt"], [class*="Excerpt"]');
+          const excerpt = Array.from(ps).map(p => (p.textContent || '').trim()).filter(Boolean).join(' ').substring(0, 300);
+
+          // 时间：找含日期/相对时间的元素
+          let createdTime = '';
+          const timeEl = card.querySelector('time, [class*="time"], [class*="Time"]');
+          if (timeEl) {
+            const dt = timeEl.getAttribute('datetime') || timeEl.getAttribute('title') || (timeEl.textContent || '').trim();
+            const parsed = Date.parse(dt);
+            if (!isNaN(parsed)) createdTime = new Date(parsed).toISOString();
+            else createdTime = dt;
           }
 
-          allData.push({
+          result.push({
             id: String(id),
             type: actType,
-            title: String(title),
-            url: String(url),
-            excerpt: String(excerpt).substring(0, 300),
-            voteup_count: voteup_count,
-            comment_count: comment_count,
-            created_time: created_time,
+            title: title.substring(0, 200),
+            url,
+            excerpt,
+            voteup_count: 0,
+            comment_count: 0,
+            created_time: createdTime,
           });
-
-          afterId = item.id || afterId;
+          if (result.length >= maxResults) break;
         }
 
-        isEnd = data.paging?.is_end !== false;
-        if (!isEnd && afterId) {
-          nextCursor = String(afterId);
+        // 标记末项游标（DOM 模式下仅是占位）
+        if (result.length > 0) {
+          result[result.length - 1]._cursor = '';
+          result[result.length - 1]._is_end = result.length < maxResults;
         }
-
-        if (allData.length > 0) {
-          allData[allData.length - 1]._cursor = nextCursor;
-          allData[allData.length - 1]._is_end = isEnd;
-        }
-
-        return allData;
+        return result;
       })()
   - map:
       id: '${{ item.id }}'

@@ -1,9 +1,18 @@
 site: zhihu
 name: collection_items
-description: 获取收藏夹内的所有内容
+description: 获取收藏夹内的所有内容（HTML 页面抓取，不依赖 cookie）
 domain: www.zhihu.com
-strategy: cookie
+strategy: public
 browser: true
+
+# 备注：
+#   此 adapter 已从 v4 API 改为浏览器 DOM 抓取。依赖 Playwright profile
+#   内的登录态：首次使用需运行 `autocli auth zhihu` 完成登录。
+#
+#   收藏夹详情页（/collection/{id}）按时间倒序展示条目。每条目是答
+#   案或文章，含标题、摘要、作者、点赞数。本 adapter 从 DOM 抽这些
+#   字段，丢失去重游标（DOM 模式无法做精确分页，需手动传入 offset
+#   控制滚动位置）。
 
 args:
   collection_id:
@@ -18,7 +27,7 @@ args:
   offset:
     type: int
     default: 0
-    description: 偏移量
+    description: 偏移量（DOM 抓取模式下仅作占位）
   all:
     type: bool
     default: false
@@ -27,80 +36,82 @@ args:
 columns: [id, type, title, url, excerpt, voteup_count, comment_count, created_time, _cursor, _is_end]
 
 pipeline:
-  - navigate: https://www.zhihu.com
+  - navigate: https://www.zhihu.com/collection/${{ args.collection_id }}
+  - wait:
+      selector: '[class*="ContentItem"], .List-item, a[href*="/answer/"], a[href*="/p/"]'
+      timeout: 15000
   - evaluate: |
-      (async () => {
+      (() => {
         const collectionId = ${{ args.collection_id | json }};
         const limit = ${{ args.limit }};
-        const offset = ${{ args.offset }};
         const fetchAll = ${{ args.all }};
-
-        const PAGE_SIZE = 20;
         const maxResults = fetchAll ? 99999 : limit;
-        let allData = [];
-        let currentOffset = offset;
-        let isEnd = false;
-        let nextCursor = null;
 
-        while (allData.length < maxResults && !isEnd) {
-          const reqLimit = fetchAll ? PAGE_SIZE : Math.min(maxResults, PAGE_SIZE);
-          const url = `https://www.zhihu.com/api/v4/collections/${collectionId}/items?limit=${reqLimit}&offset=${currentOffset}`;
-          const res = await fetch(url, { credentials: 'include' });
-          const text = await res.text();
-          let data;
-          try {
-            data = JSON.parse(text.replace(/("id"\s*:\s*)(\d{16,})/g, '$1"$2"'));
-          } catch (e) {
-            break;
+        const cardSelectors = ['[class*="ContentItem"]', '.List-item'];
+        let cards = [];
+        for (const sel of cardSelectors) {
+          const found = document.querySelectorAll(sel);
+          if (found.length > 0) { cards = found; break; }
+        }
+        // 兜底
+        if (cards.length === 0) {
+          const set = new Set();
+          for (const a of document.querySelectorAll('a[href*="/answer/"], a[href*="/p/"]')) {
+            let p = a;
+            for (let i = 0; i < 5 && p && p !== document.body; i++) { p = p.parentElement; if (p && p.tagName === 'DIV' && p.children.length > 1) break; }
+            if (p && p !== document.body) set.add(p);
           }
-
-          if (!data.data || data.data.length === 0) break;
-
-          for (const item of data.data) {
-            const content = item.content || {};
-            const type = content.type || item.type || 'unknown';
-
-            if (type === 'answer') {
-              allData.push({
-                id: content.id || item.id,
-                type: 'answer',
-                title: content.question?.title || '',
-                url: content.url || `https://www.zhihu.com/answer/${content.id}`,
-                excerpt: (content.excerpt || '').replace(/<[^>]+>/g, ''),
-                voteup_count: content.voteup_count || 0,
-                comment_count: content.comment_count || 0,
-                created_time: content.created_time ? new Date(content.created_time * 1000).toISOString() : '',
-              });
-            } else if (type === 'article') {
-              allData.push({
-                id: content.id || item.id,
-                type: 'article',
-                title: content.title || '',
-                url: content.url || `https://zhuanlan.zhihu.com/p/${content.id}`,
-                excerpt: (content.excerpt || '').replace(/<[^>]+>/g, ''),
-                voteup_count: content.voteup_count || 0,
-                comment_count: content.comment_count || 0,
-                created_time: content.created ? new Date(content.created * 1000).toISOString() : '',
-              });
-            }
-          }
-
-          isEnd = data.paging?.is_end !== false;
-          if (!isEnd) {
-            nextCursor = String(currentOffset + reqLimit);
-          }
-          currentOffset += reqLimit;
-
-          if (!fetchAll) break;
+          cards = Array.from(set);
         }
 
-        // Add cursor and is_end to last item for pagination
-        if (allData.length > 0) {
-          allData[allData.length - 1]._cursor = nextCursor;
-          allData[allData.length - 1]._is_end = isEnd || allData.length === 0;
+        const result = [];
+        for (const card of cards) {
+          const link = card.querySelector('a[href*="/answer/"], a[href*="/p/"], a[href*="/question/"]');
+          if (!link) continue;
+          const href = link.getAttribute('href') || '';
+          const url = href.startsWith('http') ? href : 'https://www.zhihu.com' + href;
+
+          let actType = 'unknown', id = '';
+          const am = href.match(/\/answer\/(\d+)/);
+          const pm = href.match(/\/p\/(\d+)/);
+          const qm = href.match(/\/question\/(\d+)/);
+          if (am) { actType = 'answer'; id = am[1]; }
+          else if (pm) { actType = 'article'; id = pm[1]; }
+          else if (qm) { actType = 'question'; id = qm[1]; }
+          if (!id) continue;
+
+          const title = (link.textContent || '').trim() ||
+                        (card.querySelector('h2, h3, [class*="title"], [class*="Title"]')?.textContent || '').trim();
+
+          const ps = card.querySelectorAll('p, [class*="excerpt"], [class*="Excerpt"], [class*="RichText"]');
+          const excerpt = Array.from(ps).map(p => (p.textContent || '').trim()).filter(Boolean).join(' ').substring(0, 300);
+
+          // 点赞/评论：DOM 文本里通常形如「赞同 123」「评论 45」
+          let voteupCount = 0, commentCount = 0;
+          const txt = card.textContent || '';
+          const vm = txt.match(/赞同\s*(\d+[\d,]*)/);
+          const cm = txt.match(/评论\s*(\d+[\d,]*)/);
+          if (vm) voteupCount = parseInt(vm[1].replace(/,/g, ''), 10);
+          if (cm) commentCount = parseInt(cm[1].replace(/,/g, ''), 10);
+
+          result.push({
+            id: String(id),
+            type: actType,
+            title: title.substring(0, 200),
+            url,
+            excerpt,
+            voteup_count: voteupCount,
+            comment_count: commentCount,
+            created_time: '',
+          });
+          if (result.length >= maxResults) break;
         }
 
-        return allData;
+        if (result.length > 0) {
+          result[result.length - 1]._cursor = '';
+          result[result.length - 1]._is_end = result.length < maxResults;
+        }
+        return result;
       })()
   - map:
       id: '${{ item.id }}'

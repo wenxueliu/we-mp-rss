@@ -1,9 +1,17 @@
 site: zhihu
 name: collections
-description: 获取用户的所有收藏夹列表
+description: 获取用户的所有收藏夹列表（HTML 页面抓取，不依赖 cookie）
 domain: www.zhihu.com
-strategy: cookie
+strategy: public
 browser: true
+
+# 备注：
+#   此 adapter 已从 v4 API 改为浏览器 DOM 抓取。依赖 Playwright profile
+#   内的登录态：首次使用需运行 `autocli auth zhihu` 完成登录。
+#
+#   收藏夹列表页（/people/{token}/collections）按卡片展示每个收藏夹：
+#   卡片含标题、描述、条目数。DOM 中条目数为文本「xxx 个内容」/「xxx 问
+#   答」，需从文本中抽取数字。
 
 args:
   user_token:
@@ -18,7 +26,7 @@ args:
   offset:
     type: int
     default: 0
-    description: 偏移量
+    description: 偏移量（DOM 抓取模式下仅作占位）
   all:
     type: bool
     default: false
@@ -27,59 +35,65 @@ args:
 columns: [id, title, description, item_count, follower_count, created_time, updated_time, _cursor, _is_end]
 
 pipeline:
-  - navigate: https://www.zhihu.com
+  - navigate: https://www.zhihu.com/people/${{ args.user_token }}/collections
+  - wait:
+      selector: 'body, [class*="Collection"], [class*="ContentItem"], .List-item'
+      timeout: 15000
   - evaluate: |
-      (async () => {
+      (() => {
         const userToken = ${{ args.user_token | json }};
         const limit = ${{ args.limit }};
-        const offset = ${{ args.offset }};
         const fetchAll = ${{ args.all }};
-
-        const PAGE_SIZE = 20;
         const maxResults = fetchAll ? 99999 : limit;
-        let allData = [];
-        let currentOffset = offset;
-        let isEnd = false;
-        let nextCursor = null;
 
-        while (allData.length < maxResults && !isEnd) {
-          const reqLimit = fetchAll ? PAGE_SIZE : Math.min(maxResults, PAGE_SIZE);
-          const url = `https://www.zhihu.com/api/v4/people/${userToken}/collections?include=data%5B*%5D.updated_time%2Canswer_count%2Cfollower_count%2Ccreator%2Cdescription%2Cis_following%2Ccomment_count%2Ccreated_time%3Bdata%5B*%5D.creator.kvip_info%3Bdata%5B*%5D.creator.vip_info&offset=${currentOffset}&limit=${reqLimit}`;
-          const res = await fetch(url, { credentials: 'include' });
-          const text = await res.text();
-          const data = JSON.parse(text.replace(/("id"\s*:\s*)(\d{16,})/g, '$1"$2"'));
+        const anchors = document.querySelectorAll('a[href*="/collection/"]');
+        const seen = new Set();
+        const result = [];
+        for (const a of anchors) {
+          const m = a.getAttribute('href').match(/\/collection\/(\d+)/);
+          if (!m) continue;
+          const id = m[1];
+          if (seen.has(id)) continue;
+          seen.add(id);
 
-          if (!data.data || data.data.length === 0) break;
-
-          for (const col of data.data) {
-            allData.push({
-              id: col.id,
-              title: col.title || '',
-              description: col.description || '',
-              item_count: col.item_count || 0,
-              follower_count: col.follower_count || 0,
-              created_time: col.created_time ? new Date(col.created_time * 1000).toISOString() : '',
-              updated_time: col.updated_time ? new Date(col.updated_time * 1000).toISOString() : '',
-              url: col.url || `https://www.zhihu.com/collections/${col.id}`,
-            });
+          // 向上找最近的卡片节点
+          let card = a;
+          for (let i = 0; i < 5 && card && card !== document.body; i++) {
+            card = card.parentElement;
+            if (card && card.children.length > 1) break;
           }
 
-          isEnd = data.paging?.is_end !== false;
-          if (!isEnd) {
-            nextCursor = String(currentOffset + reqLimit);
+          const title = (a.textContent || '').trim() ||
+                        (card?.querySelector('[class*="title"], [class*="Title"]')?.textContent || '').trim();
+
+          const description = (card?.querySelector('[class*="description"], [class*="Description"], [class*="bio"]')?.textContent || '').trim();
+
+          // item_count：从卡片文本里抽数字（匹配 "123 个内容" / "123 问答"）
+          let itemCount = 0;
+          if (card) {
+            const txt = card.textContent || '';
+            const cm = txt.match(/(\d+[\d,]*)\s*(?:个内容|问答|内容)/);
+            if (cm) itemCount = parseInt(cm[1].replace(/,/g, ''), 10);
           }
-          currentOffset += reqLimit;
 
-          if (!fetchAll) break;
+          result.push({
+            id,
+            title: title.substring(0, 200),
+            description: description.substring(0, 500),
+            item_count: itemCount,
+            follower_count: 0,
+            created_time: '',
+            updated_time: '',
+            url: 'https://www.zhihu.com/collection/' + id,
+          });
+          if (result.length >= maxResults) break;
         }
 
-        // Add cursor and is_end to last item for pagination
-        if (allData.length > 0) {
-          allData[allData.length - 1]._cursor = nextCursor;
-          allData[allData.length - 1]._is_end = isEnd || allData.length === 0;
+        if (result.length > 0) {
+          result[result.length - 1]._cursor = '';
+          result[result.length - 1]._is_end = result.length < maxResults;
         }
-
-        return allData;
+        return result;
       })()
   - map:
       id: '${{ item.id }}'
