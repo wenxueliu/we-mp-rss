@@ -50,7 +50,12 @@ class BilibiliFavoriteCollector(BaseCollector):
         return [], SyncResult(status=CollectorStatus.NO_MORE)
 
     def _run_autocli(self, args: list[str]) -> list[dict]:
-        """执行 autocli 命令并解析 JSON 输出"""
+        """执行 autocli 命令并解析 JSON 输出
+
+        autocli 的 JSON 输出可能是单行或格式化的多行 JSON。
+        必须解析整个 stdout，不能只取第一个 [/{ 开头的行（否则遇到
+        `[` 单字符成行的情况会 json.loads 失败）。
+        """
         cmd = ["autocli"] + args
         try:
             result = subprocess.run(
@@ -62,21 +67,38 @@ class BilibiliFavoriteCollector(BaseCollector):
             if result.returncode != 0:
                 logger.error("autocli failed: %s", result.stderr)
                 return []
-            lines = result.stdout.strip().split("\n")
-            for line in lines:
-                if line.startswith("{") or line.startswith("["):
-                    return json.loads(line)
+            payload = result.stdout.strip()
+            if not payload:
+                return []
+            parsed = json.loads(payload)
+            # 兼容 autocli 包一层 {"data": [...]} 的情况
+            if isinstance(parsed, dict) and "data" in parsed and isinstance(parsed["data"], list):
+                return parsed["data"]
+            if isinstance(parsed, list):
+                return parsed
+            logger.warning("autocli returned non-list JSON: %s", type(parsed))
+            return []
+        except json.JSONDecodeError as e:
+            logger.error(
+                "autocli stdout not valid JSON: %s | head=%r",
+                e, payload[:200] if payload else "",
+            )
             return []
         except Exception as e:
             logger.error("Failed to run %s: %s", cmd, e)
             return []
 
     def fetch_folders(self) -> list[dict]:
-        """获取当前用户的所有收藏夹列表"""
+        """获取当前用户的所有收藏夹列表
+
+        Note: 适配器为 B站官方 API 版（B站 /x/v3/fav/folder/created/list-all），
+        单次调用返回全部收藏夹（无翻页），只需传 -f json 即可，--limit 仅作为
+        客户端裁剪上限。
+        """
         data = self._run_autocli([
             "bilibili", "favorite-folders",
             "-f", "json",
-            "--all", "true",
+            "--limit", "1000",
         ])
         if not isinstance(data, list):
             logger.warning("fetch_folders returned non-list: %s", type(data))
@@ -228,12 +250,14 @@ class BilibiliFavoriteCollector(BaseCollector):
         stopped_by_duplicate = False
 
         while len(all_items) < limit:
-            result = self.fetch_folder_items(folder_id, cursor=cursor, limit=PAGE_SIZE)
+            page_items, page_result = self.fetch_folder_items(
+                folder_id, cursor=cursor, limit=PAGE_SIZE,
+            )
 
-            if not result.items:
+            if not page_items:
                 break
 
-            for item in result.items:
+            for item in page_items:
                 url = item.get("url", "").strip()
                 if not url:
                     continue
@@ -266,10 +290,13 @@ class BilibiliFavoriteCollector(BaseCollector):
                 if len(all_items) >= limit:
                     break
 
-            if result.status == CollectorStatus.NO_MORE or not result.cursor:
+            if (
+                page_result.status == CollectorStatus.NO_MORE
+                or not page_result.cursor
+            ):
                 break
 
-            cursor = result.cursor
+            cursor = page_result.cursor
 
         return all_items[:limit], stopped_by_duplicate
 

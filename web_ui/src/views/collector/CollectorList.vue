@@ -84,10 +84,10 @@
     <!-- 同步结果消息 -->
     <a-modal
       :visible="syncResultVisible"
-      title="同步结果"
+      title="采集任务"
       :footer="true"
-      @ok="syncResultVisible = false"
-      @cancel="syncResultVisible = false"
+      @ok="closeSyncResult"
+      @cancel="closeSyncResult"
     >
       <a-descriptions v-if="lastSyncResult" :column="1" bordered size="small">
         <a-descriptions-item label="数据源">
@@ -107,12 +107,23 @@
             "
           >
             {{ statusLabel(lastSyncResult.status) }}
+            <icon-loading v-if="taskPolling" style="margin-left: 4px" />
           </a-tag>
         </a-descriptions-item>
         <a-descriptions-item label="说明">
           {{ lastSyncResult.message }}
         </a-descriptions-item>
+        <a-descriptions-item v-if="taskElapsedLabel" label="耗时">
+          {{ taskElapsedLabel }}
+        </a-descriptions-item>
       </a-descriptions>
+      <a-alert
+        v-if="collectorStalledWarning"
+        type="warning"
+        :title="collectorStalledWarning"
+        style="margin-top: 12px"
+        show-icon
+      />
     </a-modal>
 
     <!-- 配置抽屉 -->
@@ -125,18 +136,20 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted } from "vue";
+import { ref, reactive, computed, onMounted, onBeforeUnmount } from "vue";
 import { Message } from "@arco-design/web-vue";
 import {
   IconSync,
   IconRefresh,
   IconStorage,
+  IconLoading,
 } from "@arco-design/web-vue/es/icon";
 import CollectorCard from "./components/CollectorCard.vue";
 import CollectorConfigDrawer from "./components/CollectorConfigDrawer.vue";
 import {
   listCollectors,
   triggerSync,
+  getTask,
   type CollectorInfo,
   type TaskResult,
 } from "@/api/collector";
@@ -149,6 +162,19 @@ const syncResultVisible = ref(false);
 const lastSyncResult = ref<TaskResult | null>(null);
 const configDrawerVisible = ref(false);
 const configSource = ref("");
+
+// 任务轮询状态
+const taskPolling = ref(false);
+const taskStartedAt = ref<number | null>(null);
+const taskElapsedLabel = ref("");
+const collectorStalledWarning = ref("");
+let taskPollTimer: ReturnType<typeof setInterval> | null = null;
+let elapsedTimer: ReturnType<typeof setInterval> | null = null;
+
+// 配置：轮询间隔 + 卡死警告阈值
+const POLL_INTERVAL_MS = 3000;
+const STALL_WARN_THRESHOLD_MS = 45_000; // 45s 仍 pending 给提示
+const MAX_POLL_DURATION_MS = 30 * 60_000; // 30 分钟兜底停止
 
 const stats = computed(() => {
   const entries = Object.values(collectors.value);
@@ -211,10 +237,110 @@ const handleSync = async (source: string, syncType: "incremental" | "full") => {
     lastSyncResult.value = result;
     syncResultVisible.value = true;
     await fetchCollectors();
+    // 启动任务状态轮询，让用户能看到 processing→completed/failed 的实时变化
+    startTaskPolling(result);
   } catch (err: any) {
     Message.error(err || "触发同步失败");
     await fetchCollectors();
   }
+};
+
+const startTaskPolling = (initial: TaskResult) => {
+  stopTaskPolling();
+  if (!initial.task_id) return;
+  taskPolling.value = true;
+  taskStartedAt.value = Date.now();
+  taskElapsedLabel.value = "0s";
+  collectorStalledWarning.value = "";
+
+  // 每秒更新耗时显示
+  elapsedTimer = setInterval(() => {
+    if (taskStartedAt.value == null) return;
+    const elapsedMs = Date.now() - taskStartedAt.value;
+    taskElapsedLabel.value = formatElapsed(elapsedMs);
+    // 长时间 pending → 提示 collector 进程可能没启动
+    if (
+      lastSyncResult.value &&
+      lastSyncResult.value.status === "pending" &&
+      elapsedMs > STALL_WARN_THRESHOLD_MS &&
+      !collectorStalledWarning.value
+    ) {
+      collectorStalledWarning.value =
+        "任务已排队 " +
+        Math.floor(elapsedMs / 1000) +
+        " 秒仍未开始处理，采集器进程可能未运行。" +
+        "请检查宿主机是否启动了 `python3 main.py collector` 进程。";
+    }
+  }, 1000);
+
+  // 任务状态轮询
+  taskPollTimer = setInterval(async () => {
+    if (taskStartedAt.value == null) {
+      stopTaskPolling();
+      return;
+    }
+    const elapsedMs = Date.now() - taskStartedAt.value;
+    if (elapsedMs > MAX_POLL_DURATION_MS) {
+      // 30 分钟兜底停止，避免无限轮询
+      stopTaskPolling();
+      return;
+    }
+    try {
+      const task = await getTask(initial.task_id);
+      if (!lastSyncResult.value) return;
+      // 同步状态与说明
+      lastSyncResult.value = {
+        ...lastSyncResult.value,
+        status: task.status,
+        message:
+          task.error_message ||
+          (task.status === "completed"
+            ? "采集任务已完成"
+            : task.status === "processing"
+              ? "采集器正在处理任务……"
+              : task.status === "pending"
+                ? "采集任务已加入队列，等待采集器进程拉取"
+                : task.status === "failed"
+                  ? "采集失败"
+                  : lastSyncResult.value.message),
+      };
+      // 完成/失败 → 停止轮询，刷新列表
+      if (task.status === "completed" || task.status === "failed") {
+        stopTaskPolling();
+        await fetchCollectors();
+      }
+    } catch (err) {
+      // 单次失败容忍，下次再试
+    }
+  }, POLL_INTERVAL_MS);
+};
+
+const stopTaskPolling = () => {
+  taskPolling.value = false;
+  if (taskPollTimer) {
+    clearInterval(taskPollTimer);
+    taskPollTimer = null;
+  }
+  if (elapsedTimer) {
+    clearInterval(elapsedTimer);
+    elapsedTimer = null;
+  }
+};
+
+const closeSyncResult = () => {
+  syncResultVisible.value = false;
+  stopTaskPolling();
+  taskStartedAt.value = null;
+  taskElapsedLabel.value = "";
+  collectorStalledWarning.value = "";
+};
+
+const formatElapsed = (ms: number): string => {
+  const totalSec = Math.floor(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m}m ${s}s`;
 };
 
 const handleOpenConfig = (source: string) => {
@@ -228,6 +354,10 @@ const handleConfigSaved = () => {
 
 onMounted(() => {
   fetchCollectors();
+});
+
+onBeforeUnmount(() => {
+  stopTaskPolling();
 });
 </script>
 

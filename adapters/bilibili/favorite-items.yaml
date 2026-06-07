@@ -1,0 +1,160 @@
+site: bilibili
+name: favorite-items
+description: "获取B站指定收藏夹内的所有内容（B站官方 API）"
+domain: api.bilibili.com
+strategy: cookie
+browser: true
+
+args:
+  folder_id:
+    positional: true
+    type: str
+    required: true
+    description: "收藏夹 media_id（来自 favorite-folders 的 id 字段）"
+  limit:
+    type: int
+    required: false
+    default: 20
+    description: "每页数量（建议 ≤ 20，为 B站接口上限）"
+  offset:
+    type: int
+    required: false
+    default: 0
+    description: "跳过前 N 条内容（折算为起始页 pn = floor(offset / ps) + 1）"
+  all:
+    type: bool
+    required: false
+    default: false
+    description: "是否获取全部内容（设为 true 时自动遍历所有分页）"
+
+# 与 collector.py 约定的字段集合；最后一个 item 携带 _cursor / _is_end 用于翻页
+columns: [id, type, title, url, cover, author, created_at, _cursor, _is_end]
+
+pipeline:
+  - navigate:
+      url: https://api.bilibili.com/x/web-interface/nav
+      settleMs: 3000
+  - evaluate: |
+      (async () => {
+        const folderId = ${{ args.folder_id | json }};
+        const limit = ${{ args.limit }};
+        const startOffset = ${{ args.offset }};
+        const fetchAll = ${{ args.all }};
+
+        const PAGE_SIZE = 20;  // B站收藏夹接口单页上限
+        const effectivePs = Math.min(limit || PAGE_SIZE, PAGE_SIZE);
+        const startPn = Math.floor(startOffset / effectivePs) + 1;
+        const maxResults = fetchAll ? 99999 : limit;
+        const collected = [];
+        let cursor = startOffset;
+        let isEnd = false;
+        let pn = startPn;
+        let consecutiveEmpty = 0;
+
+        const fetchPage = async (pageNum) => {
+          const url =
+            "https://api.bilibili.com/x/v3/fav/resource/list" +
+            "?media_id=" + encodeURIComponent(folderId) +
+            "&pn=" + pageNum +
+            "&ps=" + effectivePs +
+            "&platform=web" +
+            "&order=0";  // 0=收藏时间倒序
+          const res = await fetch(url, { credentials: 'include' });
+          const text = await res.text();
+          let json;
+          try {
+            json = JSON.parse(text);
+          } catch (e) {
+            throw new Error('favorite-items: non-JSON response: ' + text.slice(0, 200));
+          }
+          if (json.code !== 0) {
+            // -352 风控；-101 未登录；-403 访问被拒
+            throw new Error('favorite-items API error: code=' + json.code + ' message=' + json.message);
+          }
+          return json;
+        };
+
+        // 至少请求一次；若 fetchAll 则一直翻到 isEnd
+        while (true) {
+          let payload;
+          try {
+            payload = await fetchPage(pn);
+          } catch (e) {
+            if (collected.length > 0) {
+              // 已有部分数据时直接终止，把已抓到的部分返回出去
+              break;
+            }
+            throw e;
+          }
+
+          const data = payload.data || {};
+          const medias = data.medias || [];
+          const pageinfo = data.pageinfo || { pn: pn, ps: effectivePs, total: 0, count: 0 };
+
+          if (medias.length === 0) {
+            consecutiveEmpty += 1;
+            if (consecutiveEmpty >= 1) {
+              isEnd = true;
+              break;
+            }
+            pn += 1;
+            continue;
+          }
+          consecutiveEmpty = 0;
+
+          for (const m of medias) {
+            if (collected.length >= maxResults) {
+              isEnd = true;
+              break;
+            }
+
+            // 字段归一化：与 collector.py 期望的字段名对齐
+            const pubTime = m.pub_time;  // unix 秒
+            const createdAt = pubTime
+              ? new Date(pubTime * 1000).toISOString()
+              : "";
+            const item = {
+              id: String(m.id || ""),
+              type: m.type === 2 ? "video"
+                  : m.type === 12 ? "audio"
+                  : m.type === 21 ? "collection"
+                  : m.type === 5 ? "short_video"
+                  : "video",
+              title: m.title || "",
+              url: m.jump_url || (m.bvid ? "https://www.bilibili.com/video/" + m.bvid : ""),
+              cover: m.cover || "",
+              author: (m.upper && m.upper.name) || "",
+              created_at: createdAt,
+            };
+            collected.push(item);
+            cursor += 1;
+          }
+
+          // 翻页终止条件：B站 pageinfo.count 表示当前页条目数
+          // 当页条目 < ps 或 pn*ps >= total 时视为到底
+          if (medias.length < effectivePs) {
+            isEnd = true;
+          } else if (pageinfo.total && pn * effectivePs >= pageinfo.total) {
+            isEnd = true;
+          }
+
+          if (isEnd || !fetchAll) break;
+          pn += 1;
+
+          // 防御：单次 all 抓取硬上限
+          if (pn > 200) {
+            isEnd = true;
+            break;
+          }
+        }
+
+        // 最后一个 item 携带 cursor/isEnd 供 collector 翻页
+        if (collected.length === 0) {
+          return [];
+        }
+        const last = collected[collected.length - 1];
+        last._cursor = String(cursor);
+        last._is_end = isEnd;
+        return collected;
+      })()
+  - limit: "${{ args.limit | default(20) }}"

@@ -33,3 +33,9 @@ web_ui/src/views/.omc/
 test/data
 .remember
 .claude/worktrees/
+.codegraph/
+web_ui/test-*.js
+web_ui/test-*.png
+web_ui/_context-output/
+web_ui/playwright-report/
+web_ui/test-results/

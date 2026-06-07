@@ -1,5 +1,66 @@
 # FQA
 
+## autocli bilibili favorite-items 子命令不存在导致 B 站收藏夹采不到
+
+### 现象
+
+`shiji` 启动 B 站采集器后，日志显示收藏夹列表能拉到，但**每个收藏夹内的视频/内容全是 0 条**。
+
+```bash
+$ autocli bilibili favorite-items 3554553797 --limit 5 -f json
+error: unrecognized subcommand 'favorite-items'
+  tip: some similar subcommands exist: 'favorite-folders', 'favorite'
+```
+
+### 根因
+
+`collectors/bilibili/collector.py:104` 直接 subprocess 调用了：
+
+```python
+"bilibili", "favorite-items", str(folder_id),
+```
+
+但 `autocli` 二进制（Rust 编译，硬编码 site 列表）只注册了 `bilibili/favorite-folders` 和 `bilibili/favorite` 两个子命令，**没有 `favorite-items`**。每次调用 `autocli bilibili favorite-items` 都会报 `unrecognized subcommand`，`_run_autocli` 收到 `[]`，collector 把空数据当 `NO_MORE` 跳过，**实际抓到 0 条内容**——而且不抛错（fail-silent），所以排查时极易误判为 B 站接口问题或 cookie 失效。
+
+### 修复
+
+不需要改 autocli 二进制。autocli 是**动态发现** site 下子命令的：site 列表硬编码，但每个 site 的子命令是 `~/.autocli/adapters/<site>/<name>.yaml` 自动加载的（这个目录是 `services/shiji/adapters/` 的 symlink）。
+
+只需要新建 `adapters/bilibili/favorite-items.yaml` 即可。collector.py 的字段契约和翻页协议本来就对（`id`/`type`/`title`/`url`/`cover`/`author`/`created_at` + `_cursor`/`_is_end`），这次只是补齐数据源。
+
+**文件**: `adapters/bilibili/favorite-items.yaml`
+
+走 B 站官方 API（`/x/v3/fav/resource/list?media_id=<id>&pn=<page>&ps=20&order=0`）而不是 DOM 抓取。evaluate 脚本里把 B 站原始字段归一化为 collector 期望的契约：`upper.name` → `author`、`pub_time`（unix 秒）→ ISO 8601 `created_at`、`jump_url` → `url`、type code（2/12/21/5）→ 字符串 `"video"`/`"audio"`/`"collection"`/`"short_video"`。
+
+### 关键点
+
+| 项目 | 说明 |
+|------|------|
+| **autocli 子命令发现机制** | site 列表（`bilibili`/`zhihu`/...）硬编码在二进制里；每个 site 下的子命令是 `~/.autocli/adapters/<site>/<name>.yaml` 动态加载，命名 yaml 文件就等于注册了子命令 |
+| **数据源** | B 站官方 API `/x/v3/fav/resource/list` 替代 DOM 抓取——稳定、字段明确、pn/ps 翻页原生支持 |
+| **字段归一化位置** | 在 YAML 适配器的 `evaluate` 里做，不要在 collector.py 里做。保持 collector 与所有 site 适配器的契约统一 |
+| **翻页协议** | `pn` 是页号、`ps` 是页大小（上限 20）；adapter 把 `offset` 折算为 `startPn = floor(offset/ps) + 1`，并在最后一个 item 上挂 `_cursor`/`_is_end` 供 collector 翻页 |
+| **降级策略** | B 站风控码（`code != 0`，如 `-352` 风控、`-101` 未登录、`-403` 拒绝）时若已抓到部分数据则优雅终止并返回已抓部分，否则抛错 |
+
+### 排查命令
+
+```bash
+# 1. 确认子命令已被 autocli 发现
+autocli bilibili --help | grep favorite-items
+
+# 2. 拉真实数据验证（用任意已知的 folder_id）
+autocli bilibili favorite-items <folder_id> --limit 5 -f json
+
+# 3. 一次性走通 folders + items 链路
+autocli bilibili favorite-folders --limit 3 -f json
+# 拿到 folder id 后调上面那条
+```
+
+### 已知问题
+
+1. **`created_at` 偶发为空** —— B 站 `pub_time` 对视频类型语义是**收藏时间**而非发布时间，且部分内容类型（动态、专栏）该字段缺失。collector 的 `_save_item` 已用 `if ts:` 兜底，`published_at` 为 NULL 不影响入库。
+2. **autocli daemon flake** —— 首次调用概率性报 `Tab no longer exists` / `Failed to fetch`，重试就过。autocli 自身 bug，需在 autocli 仓库修。**当前影响**：collector `_run_autocli` 在 `returncode != 0` 时返回 `[]`，会被当作 `NO_MORE` 跳过该 folder。生产环境长期需要给 collector 加 retry（独立 PR）。
+
 ## autocli twitter following/followers 获取不到关注列表
 
 ### 现象
