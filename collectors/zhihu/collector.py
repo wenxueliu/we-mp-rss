@@ -2,12 +2,12 @@
 import json
 import logging
 import re
-import subprocess
 from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy.exc import IntegrityError
 
+from collectors.framework.autocli import run_autocli
 from collectors.framework.base import BaseCollector, SyncResult
 from collectors.framework.enums import SyncType, CollectorStatus
 from core.models.zhihu_activity import ZhihuActivity
@@ -37,37 +37,37 @@ class ZhihuCollector(BaseCollector):
     source = "zhihu"
 
     def _run_autocli(self, args: list[str]) -> dict:
-        """执行 autocli 命令并解析 JSON 输出"""
-        cmd = ["autocli"] + args
+        """执行 autocli 命令并解析 JSON 输出
+
+        瞬时 flake（`Tab no longer exists` / `Failed to fetch`）由
+        `collectors.framework.autocli.run_autocli` 指数退避重试兜底。
+        """
+        output = ""
         try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            if result.returncode != 0:
-                logger.error("autocli failed: %s", result.stderr)
+            returncode, stdout, stderr = run_autocli(args, timeout=60)
+            if returncode != 0:
+                logger.error("autocli failed: %s", stderr)
                 return {}
-            output = _strip_ansi(result.stdout.strip())
+            output = _strip_ansi(stdout.strip())
             if not output:
                 return {}
-            try:
-                return json.loads(output)
-            except json.JSONDecodeError:
-                # 尝试在输出中查找 JSON
-                lines = output.split("\n")
-                for line in lines:
-                    line = line.strip()
-                    if line.startswith("{") or line.startswith("["):
-                        try:
-                            return json.loads(line)
-                        except:
-                            continue
-                logger.error("Failed to parse JSON from output: %s", output[:200])
+            return json.loads(output)
+        except json.JSONDecodeError:
+            # 尝试在输出中查找 JSON
+            if not output:
                 return {}
+            lines = output.split("\n")
+            for line in lines:
+                line = line.strip()
+                if line.startswith("{") or line.startswith("["):
+                    try:
+                        return json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+            logger.error("Failed to parse JSON from output: %s", output[:200])
+            return {}
         except Exception as e:
-            logger.error("Failed to run %s: %s", cmd, e)
+            logger.error("Failed to run %s: %s", args, e)
             return {}
 
     def fetch_followings(self, user_token: Optional[str] = None) -> list[dict]:

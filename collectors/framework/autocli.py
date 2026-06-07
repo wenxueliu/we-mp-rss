@@ -1,0 +1,101 @@
+"""autocli subprocess wrapper with retry on transient failures.
+
+Addresses FQA.md known issue #2:
+
+  autocli daemon 首次调用概率性报 `Tab no longer exists` /
+  `Failed to fetch`，重试就过。是 autocli 自身 bug，需在 autocli
+  仓库修。本模块在 collector 这一层兜底：指数退避重试，瞬时
+  flake 不再被当成 `NO_MORE` 跳过 folder/page。
+
+retry 触发条件（与 FQA 描述对齐）：
+  - subprocess 退出码非 0
+  - subprocess.TimeoutExpired（autocli 卡死）
+
+不做 stderr 内容分类：retry 真实错误（如 cookie 过期、rate limit）
+的代价是几次额外重试 + 7s 延迟，远小于「瞬时 flake 误判 NO_MORE
+导致整个 folder/page 漏数据」的代价。
+"""
+import logging
+import subprocess
+import time
+from typing import Tuple
+
+logger = logging.getLogger(__name__)
+
+# 默认值与 twitter adapter 的 retry 节奏对齐（10s → 1s/2s/4s 更激进）
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_TIMEOUT = 120
+DEFAULT_BACKOFF_BASE = 1.0  # 1+2+4 = 7s 兜底窗口
+
+
+def run_autocli(
+    args: list,
+    *,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    timeout: int = DEFAULT_TIMEOUT,
+    backoff_base: float = DEFAULT_BACKOFF_BASE,
+) -> Tuple[int, str, str]:
+    """执行 autocli 子进程，瞬时失败按指数退避重试。
+
+    Args:
+        args: 传给 autocli 的参数（不含 `autocli` 自身），例如
+            `["bilibili", "favorite-folders", "-f", "json"]`
+        max_retries: 最大重试次数（不含首次调用），默认 3
+        timeout: 单次调用的 subprocess 超时（秒），默认 120
+        backoff_base: 退避基数（秒），实际 sleep = base * 2^(attempt-1)
+
+    Returns:
+        (returncode, stdout, stderr) — 来自最后一次调用。
+        成功时 returncode == 0，stdout 是原始输出。
+        持续失败时 returncode != 0，stderr 保留最后一次的错误信息。
+    """
+    cmd = ["autocli"] + args
+    max_attempts = max_retries + 1
+    last_rc = -1
+    last_stdout = ""
+    last_stderr = ""
+    summary = " ".join(args[:3])
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                "autocli timeout (attempt %d/%d, %ds): %s",
+                attempt, max_attempts, timeout, summary,
+            )
+            last_rc = -1
+            last_stdout = ""
+            last_stderr = f"timeout after {timeout}s"
+        except FileNotFoundError as e:
+            # autocli 没装好，直接终止，不重试
+            logger.error("autocli binary not found: %s", e)
+            return -1, "", f"autocli not found: {e}"
+        else:
+            if result.returncode == 0:
+                if attempt > 1:
+                    logger.info(
+                        "autocli recovered on attempt %d/%d: %s",
+                        attempt, max_attempts, summary,
+                    )
+                return 0, result.stdout, result.stderr
+
+            last_rc = result.returncode
+            last_stdout = result.stdout
+            last_stderr = result.stderr or ""
+            logger.warning(
+                "autocli failed (attempt %d/%d, rc=%d): %s | stderr=%s",
+                attempt, max_attempts, result.returncode, summary,
+                last_stderr[:200].strip() or "(empty)",
+            )
+
+        # 末次失败后不再 sleep
+        if attempt >= max_attempts:
+            break
+
+        backoff = backoff_base * (2 ** (attempt - 1))
+        time.sleep(backoff)
+
+    return last_rc, last_stdout, last_stderr

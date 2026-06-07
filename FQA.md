@@ -59,7 +59,7 @@ autocli bilibili favorite-folders --limit 3 -f json
 ### 已知问题
 
 1. **`created_at` 偶发为空** —— B 站 `pub_time` 对视频类型语义是**收藏时间**而非发布时间，且部分内容类型（动态、专栏）该字段缺失。collector 的 `_save_item` 已用 `if ts:` 兜底，`published_at` 为 NULL 不影响入库。
-2. **autocli daemon flake** —— 首次调用概率性报 `Tab no longer exists` / `Failed to fetch`，重试就过。autocli 自身 bug，需在 autocli 仓库修。**当前影响**：collector `_run_autocli` 在 `returncode != 0` 时返回 `[]`，会被当作 `NO_MORE` 跳过该 folder。生产环境长期需要给 collector 加 retry（独立 PR）。
+2. **autocli daemon flake** ✅ 已修复 —— 首次调用概率性报 `Tab no longer exists` / `Failed to fetch`，重试就过。autocli 自身 bug，长期需在 autocli 仓库修。**修复**：在 `collectors/framework/autocli.py:run_autocli()` 统一加 retry 兜底，bilibili / zhihu 的 `_run_autocli` 改为调用它。`returncode != 0` 或 `subprocess.TimeoutExpired` 触发指数退避重试（默认 3 次、1s/2s/4s，总计 7s 兜底窗口）；用尽重试后返回最后一次结果，调用方仍按失败处理（bilibili 返回 `[]`、zhihu 返回 `{}`），不会因为瞬时 flake 把 folder 当 `NO_MORE` 跳过。烟测（`/tmp/bilibili_run/run_bilibili_smoke.py`）已验证：mock subprocess 在前两次 `favorite-items` 返回 flake，第三次返回真实数据，最终 1 条记录成功入库。单元测试 `tests/unit/test_autocli_retry.py` 覆盖 9 个场景（成功路径、flake 恢复、超时恢复、用尽重试、退避序列 1/2/4 和 2/4/8、max_retries=0、FileNotFoundError）。
 
 ## autocli twitter following/followers 获取不到关注列表
 

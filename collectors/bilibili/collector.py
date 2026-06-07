@@ -5,13 +5,13 @@
 """
 import json
 import logging
-import subprocess
 from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy.exc import IntegrityError
 
 from collectors.framework.base import BaseCollector, SyncResult
+from collectors.framework.autocli import run_autocli
 from collectors.framework.enums import SyncType, CollectorStatus
 from core.recommend.models import RecommendContent, RecommendSource
 from core.database import DB
@@ -55,19 +55,16 @@ class BilibiliFavoriteCollector(BaseCollector):
         autocli 的 JSON 输出可能是单行或格式化的多行 JSON。
         必须解析整个 stdout，不能只取第一个 [/{ 开头的行（否则遇到
         `[` 单字符成行的情况会 json.loads 失败）。
+
+        瞬时 flake（`Tab no longer exists` / `Failed to fetch`）由
+        `collectors.framework.autocli.run_autocli` 指数退避重试兜底。
         """
-        cmd = ["autocli"] + args
         try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            if result.returncode != 0:
-                logger.error("autocli failed: %s", result.stderr)
+            returncode, stdout, stderr = run_autocli(args, timeout=120)
+            if returncode != 0:
+                logger.error("autocli failed: %s", stderr)
                 return []
-            payload = result.stdout.strip()
+            payload = stdout.strip()
             if not payload:
                 return []
             parsed = json.loads(payload)
@@ -85,7 +82,7 @@ class BilibiliFavoriteCollector(BaseCollector):
             )
             return []
         except Exception as e:
-            logger.error("Failed to run %s: %s", cmd, e)
+            logger.error("Failed to run %s: %s", args, e)
             return []
 
     def fetch_folders(self) -> list[dict]:
