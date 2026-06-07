@@ -214,11 +214,12 @@ class BilibiliFavoriteCollector(BaseCollector):
             total_fetched += len(folder_items)
 
             if stopped:
-                logger.info("收藏夹 %s 遇到重复，%s 模式停止",
-                            folder_name, sync_type.value)
                 if sync_type == SyncType.INCREMENTAL:
+                    logger.info("收藏夹 %s 增量模式遇重复停止", folder_name)
                     last_status = CollectorStatus.DUPLICATE
                     break
+                else:
+                    logger.debug("收藏夹 %s 全量模式遇重复，继续下一个", folder_name)
 
         db.close()
         return SyncResult(

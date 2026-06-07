@@ -383,12 +383,12 @@ class ZhihuCollector(BaseCollector):
             new_count += len(user_activities)
 
             if stopped:
-                logger.info("用户 %s 遇到重复，%s 模式停止",
-                           user_token, sync_type.value)
-                # 增量模式遇重复停止，全量模式继续
                 if sync_type == SyncType.INCREMENTAL:
+                    logger.info("用户 %s 增量模式遇重复停止", user_token)
                     last_status = CollectorStatus.DUPLICATE
                     break
+                else:
+                    logger.debug("用户 %s 全量模式遇重复，继续下一个", user_token)
 
         db.close()
         return SyncResult(
