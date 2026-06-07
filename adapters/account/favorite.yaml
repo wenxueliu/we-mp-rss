@@ -1,0 +1,31 @@
+site: account
+name: favorite
+description: "favorite (auto-generated)"
+domain: account.bilibili.com
+strategy: cookie
+browser: true
+
+args:
+  limit:
+    type: int
+    default: 20
+    description: Number of items to return
+
+pipeline:
+  - navigate: "https://account.bilibili.com/account/home?fav=1"
+  - evaluate: |
+      (async () => {
+        const res = await fetch("https://api.bilibili.com/x/web-show/wbi/res/locs?pf=0&ids=2837,2836,2870,2953,2954,2955,2956,5672", {
+          credentials: 'include'
+        });
+        const data = await res.json();
+        return (data?.data || []);
+      })()
+      
+  - map:
+      rank: "${{ index + 1 }}"
+      title: "${{ item.title }}"
+      url: "${{ item.url }}"
+  - limit: "${{ args.limit | default(20) }}"
+
+columns: ["rank", "title", "url"]

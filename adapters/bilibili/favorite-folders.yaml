@@ -1,111 +1,61 @@
 site: bilibili
 name: favorite-folders
-description: "获取B站当前用户的所有收藏夹列表"
-meta_title: "B站收藏夹列表 - 哔哩哔哩"
-meta_description: "B站用户收藏夹列表"
-meta_keywords: "bilibili,收藏夹,favorite,folder"
-tags: [bilibili, favorite, folder, collection]
+description: List all my Bilibili favorite folders
 domain: api.bilibili.com
 strategy: cookie
 browser: true
 
 args:
+  mid:
+    type: str
+    default: ""
+    description: B站 uid (留空自动从 cookie 推断)
   limit:
     type: int
-    required: false
-    default: 20
-    description: "每页数量"
-  offset:
-    type: int
-    required: false
-    default: 0
-    description: "跳过前N条"
-  all:
-    type: bool
-    required: false
-    default: false
-    description: "是否获取全部收藏夹（设为 true 时自动遍历所有分页）"
+    default: 100
+    description: Number of folders to return
 
-columns: [id, title, media_id, count, created_at, _cursor, _is_end]
+columns: [id, title, count, cover, intro, attribute, fav_state, media_count, type]
 
 pipeline:
-  - navigate: https://account.bilibili.com/favourite/favlist
+  - navigate:
+      url: https://api.bilibili.com/x/web-interface/nav
+      settleMs: 3000
   - evaluate: |
       (async () => {
-        const limit = ${{ args.limit }};
-        const offset = ${{ args.offset }};
-        const fetchAll = ${{ args.all }};
-
-        const PAGE_SIZE = 20;
-        const maxResults = fetchAll ? 99999 : limit;
-        const allData = [];
-        let currentOffset = offset;
-        let rank = offset + 1;
-        let hasMore = true;
-
-        while (allData.length < maxResults && hasMore) {
-          const reqLimit = fetchAll ? PAGE_SIZE : Math.min(maxResults - allData.length, PAGE_SIZE);
-          const pn = Math.floor(currentOffset / PAGE_SIZE) + 1;
-          const url = 'https://api.bilibili.com/x/v2/fav/folder?pn=' + pn + '&ps=' + reqLimit;
-
-          const result = await new Promise((resolve) => {
-            const xhr = new XMLHttpRequest();
-            xhr.open('GET', url, true);
-            xhr.withCredentials = true;
-            xhr.setRequestHeader('Referer', 'https://www.bilibili.com');
-            xhr.setRequestHeader('Origin', 'https://www.bilibili.com');
-            xhr.onload = () => {
-              try {
-                resolve(JSON.parse(xhr.responseText));
-              } catch (e) {
-                resolve({ code: -1, message: e.message });
-              }
-            };
-            xhr.onerror = () => resolve({ code: -1, message: 'network error' });
-            xhr.send();
+        // 优先用参数 mid；否则从 nav 接口拿登录态里的 mid
+        var mid = args.mid;
+        if (!mid) {
+          var navRes = await fetch("https://api.bilibili.com/x/web-interface/nav", {
+            credentials: 'include'
           });
-
-          if (result.code !== 0 || !result.data) {
-            hasMore = false;
-            break;
-          }
-
-          const keys = Object.keys(result.data);
-          if (keys.length === 0) {
-            hasMore = false;
-            break;
-          }
-
-          for (const key of keys) {
-            if (allData.length >= maxResults) break;
-            const item = result.data[key];
-            allData.push({
-              id: item.media_id,
-              title: item.name,
-              media_id: item.media_id,
-              count: item.cur_count,
-              created_at: item.ctime ? new Date(item.ctime * 1000).toISOString() : '',
-              rank: rank++,
-              _is_end: !hasMore,
-            });
-          }
-
-          hasMore = keys.length >= reqLimit;
-          if (!fetchAll) break;
-
-          currentOffset += keys.length;
+          var navJson = await navRes.json();
+          mid = navJson.data && navJson.data.mid;
         }
+        if (!mid) throw new Error('Cannot resolve B站 mid. Please pass --mid <uid>.');
 
-        return allData;
+        var listRes = await fetch(
+          "https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=" + mid,
+          { credentials: 'include' }
+        );
+        var listJson = await listRes.json();
+        if (listJson.code !== 0) {
+          throw new Error('list-all API error: code=' + listJson.code + ' message=' + listJson.message);
+        }
+        var folders = (listJson.data && listJson.data.list) || [];
+
+        return folders.map(function (f) {
+          return {
+            id: f.id,
+            title: f.title,
+            count: f.media_count,
+            cover: f.cover,
+            intro: f.intro,
+            attribute: f.attribute,
+            fav_state: f.fav_state,
+            media_count: f.media_count,
+            type: f.type
+          };
+        });
       })()
-
-  - map:
-      id: '${{ item.id }}'
-      title: '${{ item.title | default("") }}'
-      media_id: '${{ item.media_id | default("") }}'
-      count: '${{ item.count | default(0) }}'
-      created_at: '${{ item.created_at | default("") }}'
-      _cursor: '${{ item.rank }}'
-      _is_end: '${{ item._is_end }}'
-
-  - limit: '${{ args.all ? 99999 : args.limit }}'
+  - limit: "${{ args.limit | default(100) }}"
