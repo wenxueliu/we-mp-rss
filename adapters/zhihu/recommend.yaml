@@ -1,0 +1,153 @@
+site: zhihu
+name: recommend
+description: 获取知乎首页推荐流（不依赖 cookie，复用浏览器登录态抓取首页 TopStory 卡片）
+domain: www.zhihu.com
+strategy: public
+browser: true
+
+# 备注：
+#   与 `activities` adapter 的区别：
+#   - activities 拉的是「/people/{token}/activities」关注流
+#   - recommend 拉的是「https://www.zhihu.com/」首页 TopStory 推荐流
+#     （登录态下显示「为你推荐」卡片；未登录时显示公共热门内容）
+#   - 推荐流不按 user_token 区分，adapter 不接受 user_token 参数
+#
+#   抓取策略与 activities 一致：DOM 抓取，selector 宽松（避免无内容时
+#   daemon 30s timeout），标题/URL/摘要/时间抽取。
+#
+#   调用方：collectors/zhihu/collector.py → fetch_homepage_recommend()
+#   写库时 source_type=recommend（与 activities 区分）。
+
+args:
+  limit:
+    type: int
+    default: 50
+    description: 获取数量上限
+
+columns: [id, type, title, url, excerpt, voteup_count, comment_count, created_time, _cursor, _is_end]
+
+pipeline:
+  - navigate: https://www.zhihu.com/
+  # 等待首页渲染：宽松选择器，避免空内容卡 30s timeout
+  - wait:
+      selector: 'body, [class*="AppHeader"], [class*="Topstory"]'
+      timeout: 15000
+  - evaluate: |
+      (() => {
+        const limit = ${{ args.limit }};
+
+        // 直接收集所有指向 /question/、/answer/、/p/ 的链接
+        // 比"找卡片再找链接"更鲁棒：知乎首页 DOM 结构经常改版，
+        // 卡片 class 名命名飘忽（TopstoryItem / ContentItem / Card / Feed），
+        // 但链接 href 模式是稳定的。
+        const seen = new Set();
+        const result = [];
+        const anchors = document.querySelectorAll('a[href*="/question/"], a[href*="/answer/"], a[href*="/p/"]');
+
+        // 噪音规则：跳过追踪链接（带 plugcb/广告回调参数）和推荐关注 widget
+        const NOISE_HREF_RE = /plugcb=|utm_source=|recommend_feed|recommend_users/i;
+        const NOISE_TITLE_RE = /^(创作中心|推荐关注|为你推荐|广告|赞助)$/;
+
+        for (const link of anchors) {
+          const href = link.getAttribute('href') || '';
+          if (!href) continue;
+          if (NOISE_HREF_RE.test(href)) continue;
+          const url = href.startsWith('http') ? href : 'https://www.zhihu.com' + href;
+
+          // 推断类型 + id
+          let actType = 'unknown', id = '';
+          const qm = href.match(/\/question\/(\d+)/);
+          const am = href.match(/\/answer\/(\d+)/);
+          const pm = href.match(/\/p\/(\d+)/);
+          if (qm) { actType = 'QUESTION_CREATED'; id = qm[1]; }
+          else if (am) { actType = 'ANSWER_CREATED'; id = am[1]; }
+          else if (pm) { actType = 'ARTICLE_CREATED'; id = pm[1]; }
+          if (!id) continue;
+          // 同一 id 多次出现（如右侧热榜 + 主推荐流都引用同一 question）只保留首次
+          if (seen.has(id)) continue;
+          seen.add(id);
+
+          // 标题：多策略取
+          // 1) 链接 title 属性
+          // 2) 链接自身 text
+          // 3) 向上找最近的 h1/h2/h3 / [class*=Title]
+          const linkText = (link.textContent || '').trim();
+          const linkTitle = (link.getAttribute('title') || '').trim();
+          let title = '';
+          if (linkTitle && linkTitle.length > 3) title = linkTitle;
+          else if (linkText && linkText.length > 3) title = linkText;
+          else {
+            let p = link.parentElement;
+            for (let i = 0; i < 5 && p && p !== document.body; i++) {
+              p = p.parentElement;
+              const heading = p && p.querySelector('h1, h2, h3, [class*="title"], [class*="Title"]');
+              if (heading) {
+                const t = (heading.textContent || '').trim();
+                if (t && t.length > 3) { title = t; break; }
+              }
+            }
+          }
+          // 噪音标题（如"创作中心Lv3"）直接丢弃，不入库
+          if (NOISE_TITLE_RE.test(title)) continue;
+          // 仍然为空 → 用 id 占位
+          if (!title) title = `[${actType}:${id}]`;
+
+          // 摘要：链接最近祖先容器内的 <p> 文本
+          let excerpt = '';
+          let p = link.parentElement;
+          for (let i = 0; i < 4 && p && p !== document.body; i++) {
+            p = p.parentElement;
+            if (p) {
+              const ps = p.querySelectorAll('p, [class*="excerpt"], [class*="Excerpt"], [class*="RichText"]');
+              excerpt = Array.from(ps).map(el => (el.textContent || '').trim()).filter(Boolean).join(' ').substring(0, 300);
+              if (excerpt) break;
+            }
+          }
+
+          // 时间：链接祖先内的 time / datetime
+          let createdTime = '';
+          let pt = link.parentElement;
+          for (let i = 0; i < 4 && pt && pt !== document.body; i++) {
+            pt = pt.parentElement;
+            if (!pt) break;
+            const timeEl = pt.querySelector('time, [class*="time"], [class*="Time"]');
+            if (timeEl) {
+              const dt = timeEl.getAttribute('datetime') || timeEl.getAttribute('title') || (timeEl.textContent || '').trim();
+              const parsed = Date.parse(dt);
+              createdTime = !isNaN(parsed) ? new Date(parsed).toISOString() : dt;
+              break;
+            }
+          }
+
+          result.push({
+            id: String(id),
+            type: actType,
+            title: title.substring(0, 200),
+            url,
+            excerpt,
+            voteup_count: 0,
+            comment_count: 0,
+            created_time: createdTime,
+          });
+          if (result.length >= limit) break;
+        }
+
+        // 首页推荐流是单次快照，不分页
+        if (result.length > 0) {
+          result[result.length - 1]._cursor = '';
+          result[result.length - 1]._is_end = true;
+        }
+        return result;
+      })()
+  - map:
+      id: '${{ item.id }}'
+      type: '${{ item.type }}'
+      title: '${{ item.title | truncate(100) }}'
+      url: '${{ item.url | default("") }}'
+      excerpt: '${{ item.excerpt | truncate(200) | default("") }}'
+      voteup_count: '${{ item.voteup_count | default(0) }}'
+      comment_count: '${{ item.comment_count | default(0) }}'
+      created_time: '${{ item.created_time | default("") }}'
+      _cursor: '${{ item._cursor | default("") }}'
+      _is_end: '${{ item._is_end | default(true) }}'
+  - limit: '${{ args.limit }}'

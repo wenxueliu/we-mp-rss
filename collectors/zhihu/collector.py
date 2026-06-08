@@ -23,6 +23,15 @@ INCREMENTAL_LIMIT = 50
 FULL_LIMIT = 1000
 PAGE_SIZE = 50
 
+# 知乎首页推荐流（autocli zhihu recommend）每次拉取上限。
+# 首页推荐是单次快照，不分页；保留与 INCREMENTAL_LIMIT 一致便于统一调度。
+HOMEPAGE_RECOMMEND_LIMIT = 50
+
+# 知乎首页推荐流写入 recommend_contents 时用的 source_type / source_name。
+# 跟关注动态（source_type="zhihu"）区分开，方便 UI / 筛选 / 来源管理。
+HOMEPAGE_SOURCE_TYPE = "recommend"
+HOMEPAGE_SOURCE_NAME = "知乎首页推荐"
+
 
 def _normalize_zhihu_url(u: str) -> tuple[str, str]:
     """规范化 autocli 返回的知乎 url.
@@ -353,6 +362,47 @@ class ZhihuCollector(BaseCollector):
                 cursor=next_cursor,
             )
 
+    def fetch_homepage_recommend(
+        self,
+        limit: int = HOMEPAGE_RECOMMEND_LIMIT,
+    ) -> tuple[list[dict], SyncResult]:
+        """拉取知乎首页推荐流（autocli zhihu recommend）
+
+        与 fetch_activities 的区别：
+        - 不需要 user_token（首页推荐是平台级，不绑定具体用户）
+        - 一次性快照，adapter 不分页（NO_MORE）
+        - 写库时 source_type="recommend"（区分于关注动态的 "zhihu"）
+
+        Returns:
+            (items, sync_result): items 列表元素结构与 fetch_activities 一致
+        """
+        args = ["zhihu", "recommend", "-f", "json", "--limit", str(limit)]
+        data = self._run_autocli(args)
+        # 注意：先校验类型再校验长度。空列表是合法的 NO_MORE，不是 ERROR。
+        if not isinstance(data, list):
+            return [], SyncResult(
+                status=CollectorStatus.ERROR,
+                error_message="autocli 调用失败",
+            )
+        if len(data) == 0:
+            return [], SyncResult(status=CollectorStatus.NO_MORE)
+
+        # 首页推荐流是单次快照，adapter 直接 _is_end=true
+        items = [
+            {
+                "id": item.get("id", ""),
+                "type": item.get("type", "unknown"),
+                "title": item.get("title", ""),
+                "url": item.get("url", ""),
+                "excerpt": item.get("excerpt", ""),
+                "voteup_count": item.get("voteup_count", 0),
+                "comment_count": item.get("comment_count", 0),
+                "created_at": item.get("created_time", ""),
+            }
+            for item in data
+        ]
+        return items, SyncResult(status=CollectorStatus.NO_MORE)
+
     def sync(self, sync_type: SyncType) -> SyncResult:
         """采集入口：遍历关注用户 → 逐用户采集动态 → 停止判断
 
@@ -434,6 +484,8 @@ class ZhihuCollector(BaseCollector):
         # autocli daemon flake 检测:followings 数量正常(>=3)但 new_count
         # 远小于 followings 数量(每个用户都空)→ 大概率 autocli tab 状态失效
         # 导致 19/20 用户返回空。这种情况不能静默 SUCCESS,要明确告诉用户。
+        # 注意：只关注 activities 流（new_count 此时还没加 homepage_recommend），
+        # 避免首页推荐的内容冲掉 flake 告警。
         if (
             sync_type == SyncType.FULL
             and len(followings) >= 3
@@ -449,6 +501,12 @@ class ZhihuCollector(BaseCollector):
                 items_fetched=new_count,
                 error_message=ZHIHU_AUTOCLI_FLAKE_MSG,
             )
+
+        # 追加采集：知乎首页推荐流（写 recommend_contents, source_type="recommend"）
+        # - 在 flake 检测通过后才跑，避免 flake 时也调两次 autocli
+        # - homepage_recommend 独立失败不影响主流程状态
+        homepage_new = self._fetch_and_save_homepage_recommend(db)
+        new_count += homepage_new
 
         db.close()
         return SyncResult(
@@ -564,6 +622,8 @@ class ZhihuCollector(BaseCollector):
         self,
         db,
         activity_data: dict,
+        source_type: str = "zhihu",
+        source_name: str = "知乎动态",
     ) -> bool:
         """将单条知乎动态写入 recommend_contents 表（URL 去重）
 
@@ -574,6 +634,11 @@ class ZhihuCollector(BaseCollector):
           - created_time → published_at
           - voteup_count / comment_count / user_token / owner_token / activity_type
             不映射(用户决策:当普通文本,推荐引擎自己算分)
+
+        Args:
+            source_type: 写入 recommend_contents.source_type 的值。
+                关注动态走 "zhihu"，首页推荐走 "recommend"（见 HOMEPAGE_SOURCE_TYPE）。
+            source_name: 写入 recommend_contents.source_name 的值。
 
         Returns:
             True=成功写入, False=跳过（已存在或写入失败）
@@ -601,9 +666,17 @@ class ZhihuCollector(BaseCollector):
         if exists:
             return False
 
-        source_id = self._ensure_zhihu_source(db)
+        source_id = self._ensure_recommend_source(
+            db,
+            source_type=source_type,
+            name=source_name,
+            url=f"zhihu://{source_type}",
+        )
         if not source_id:
-            logger.error("无法获取/创建知乎 RecommendSource,跳过 url=%s", url)
+            logger.error(
+                "无法获取/创建知乎 RecommendSource(source_type=%s),跳过 url=%s",
+                source_type, url,
+            )
             return False
 
         title = str(activity_data.get("title", ""))
@@ -625,20 +698,20 @@ class ZhihuCollector(BaseCollector):
             url=url,
             description=excerpt,
             published_at=published_at,
-            source_name="知乎动态",
+            source_name=source_name,
         )
         result = engine.calculate_score(temp, {})
         status = calculate_content_status(result.score)
 
         content = RecommendContent(
             source_id=source_id,
-            source_type="zhihu",
-            source_name="知乎动态",
+            source_type=source_type,
+            source_name=source_name,
             title=title,
             url=url,
             description=excerpt,
             published_at=published_at,
-            tags=json.dumps(["zhihu"]),
+            tags=json.dumps([source_type]),
             freshness_score=result.freshness,
             recommendation_score=result.score,
             status=status,
@@ -662,16 +735,38 @@ class ZhihuCollector(BaseCollector):
         跟 TwitterCollector._ensure_twitter_source 同样的模式。
         这条 RecommendSource 不会出现在 UI 也不会被任务调度使用,只是 schema 完整性占位。
         """
+        return ZhihuCollector._ensure_recommend_source(
+            db, source_type="zhihu", name="知乎动态", url="zhihu://activities",
+        )
+
+    @staticmethod
+    def _ensure_recommend_source(
+        db,
+        source_type: str,
+        name: str,
+        url: str,
+    ) -> int:
+        """通用 helper：按 source_type 获取/创建 RecommendSource
+
+        Args:
+            db: SQLAlchemy session
+            source_type: RecommendSource.source_type（"zhihu" / "recommend" / ...）
+            name: RecommendSource.name（人类可读名）
+            url: RecommendSource.url（占位串，可解析回原 source）
+
+        Returns:
+            source.id（int），失败返回 0
+        """
         source = db.query(RecommendSource).filter(
-            RecommendSource.source_type == "zhihu"
+            RecommendSource.source_type == source_type
         ).first()
         if source:
             return source.id
 
         source = RecommendSource(
-            name="知乎动态",
-            source_type="zhihu",
-            url="zhihu://activities",
+            name=name,
+            source_type=source_type,
+            url=url,
             enabled=True,
             fetch_interval=24.0,
         )
@@ -683,9 +778,52 @@ class ZhihuCollector(BaseCollector):
             db.rollback()
             # 并发创建时可能冲突,重新查询
             source = db.query(RecommendSource).filter(
-                RecommendSource.source_type == "zhihu"
+                RecommendSource.source_type == source_type
             ).first()
             return source.id if source else 0
+
+    def _fetch_and_save_homepage_recommend(self, db) -> int:
+        """拉取并保存知乎首页推荐流到 recommend_contents
+
+        与 `_fetch_user_activities_with_limit` 的关注流路径并列：
+        - 写库 source_type=HOMEPAGE_SOURCE_TYPE ("recommend")
+        - source_name=HOMEPAGE_SOURCE_NAME ("知乎首页推荐")
+        - URL 去重复用 `_save_to_recommend`（已参数化 source_type/source_name）
+
+        Returns:
+            本次新写入 recommend_contents 的条数（已存在的 URL 不计）
+        """
+        try:
+            items, sync_result = self.fetch_homepage_recommend()
+        except Exception as e:
+            logger.warning("知乎首页推荐采集失败: %s", e)
+            return 0
+
+        if sync_result.status == CollectorStatus.ERROR:
+            logger.warning(
+                "知乎首页推荐 adapter 返回 ERROR: %s",
+                sync_result.error_message,
+            )
+            return 0
+        if not items:
+            logger.info("知乎首页推荐 adapter 返回空列表，跳过写入")
+            return 0
+
+        new_count = 0
+        for item in items:
+            saved = self._save_to_recommend(
+                db,
+                item,
+                source_type=HOMEPAGE_SOURCE_TYPE,
+                source_name=HOMEPAGE_SOURCE_NAME,
+            )
+            if saved:
+                new_count += 1
+        logger.info(
+            "知乎首页推荐: 拉取 %d 条, 新写入 %d 条 (source_type=%s)",
+            len(items), new_count, HOMEPAGE_SOURCE_TYPE,
+        )
+        return new_count
 
 
 class _TempRecommendContent:

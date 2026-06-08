@@ -5,6 +5,9 @@ from unittest.mock import MagicMock, patch, PropertyMock
 from collectors.framework.enums import SyncType, CollectorStatus
 from collectors.framework.base import SyncResult, BaseCollector
 from collectors.zhihu.collector import (
+    HOMEPAGE_RECOMMEND_LIMIT,
+    HOMEPAGE_SOURCE_NAME,
+    HOMEPAGE_SOURCE_TYPE,
     ZHIHU_AUTH_EXPIRED_MSG,
     ZHIHU_TOKEN_MISSING_MSG,
     ZhihuCollector,
@@ -338,6 +341,210 @@ class TestZhihuCollectorErrorMessages(unittest.TestCase):
         self.assertIsNone(token)
         # 失败时不应该写 DB
         mock_session.add.assert_not_called()
+
+
+class TestZhihuHomepageRecommend(unittest.TestCase):
+    """UT-HP-001~005: ZhihuCollector.fetch_homepage_recommend + 集成
+
+    覆盖：
+    - autocli zhihu recommend --limit N 调用
+    - adapter ERROR 路径（autocli 失败）
+    - adapter 空列表路径
+    - 写库时 source_type=recommend（区分于关注动态的 zhihu）
+    - _fetch_and_save_homepage_recommend 集成：URL 去重 + 推荐引擎调用
+    """
+
+    def setUp(self):
+        self.collector = ZhihuCollector()
+
+    # ── UT-HP-001: autocli 命令拼装正确 ──
+    def test_fetch_homepage_recommend_invokes_autocli_with_limit(self):
+        """UT-HP-001: fetch_homepage_recommend 调 autocli zhihu recommend --limit 50"""
+        with patch.object(ZhihuCollector, "_run_autocli") as mock_run_autocli:
+            mock_run_autocli.return_value = []  # 空列表 → NO_MORE
+            items, result = self.collector.fetch_homepage_recommend()
+
+        # autocli 命令: zhihu recommend -f json --limit 50
+        mock_run_autocli.assert_called_once()
+        called_args = mock_run_autocli.call_args[0][0]
+        self.assertEqual(called_args, ["zhihu", "recommend", "-f", "json", "--limit", "50"])
+        # 空列表 → NO_MORE
+        self.assertEqual(items, [])
+        self.assertEqual(result.status, CollectorStatus.NO_MORE)
+        # 默认 limit 常量是 50
+        self.assertEqual(HOMEPAGE_RECOMMEND_LIMIT, 50)
+
+    def test_fetch_homepage_recommend_honors_custom_limit(self):
+        """UT-HP-001b: 自定义 limit 透传到 autocli"""
+        with patch.object(ZhihuCollector, "_run_autocli") as mock_run_autocli:
+            mock_run_autocli.return_value = []
+            self.collector.fetch_homepage_recommend(limit=10)
+
+        called_args = mock_run_autocli.call_args[0][0]
+        self.assertEqual(called_args[-2:], ["--limit", "10"])
+
+    # ── UT-HP-002: adapter ERROR 路径 ──
+    def test_fetch_homepage_recommend_error_on_autocli_failure(self):
+        """UT-HP-002: autocli 调用失败（返回空 dict / 非 list）→ ERROR"""
+        with patch.object(ZhihuCollector, "_run_autocli") as mock_run_autocli:
+            # autocli 失败时 _run_autocli 返回 {}
+            mock_run_autocli.return_value = {}
+            items, result = self.collector.fetch_homepage_recommend()
+
+        self.assertEqual(items, [])
+        self.assertEqual(result.status, CollectorStatus.ERROR)
+        self.assertIn("autocli", result.error_message or "")
+
+    # ── UT-HP-003: 正常返回 item 列表 ──
+    def test_fetch_homepage_recommend_parses_items(self):
+        """UT-HP-003: 正常返回时正确解析 item dict"""
+        with patch.object(ZhihuCollector, "_run_autocli") as mock_run_autocli:
+            mock_run_autocli.return_value = [
+                {
+                    "id": "123",
+                    "type": "QUESTION_CREATED",
+                    "title": "什么是 X?",
+                    "url": "https://www.zhihu.com/question/123",
+                    "excerpt": "excerpt-text",
+                    "voteup_count": 100,
+                    "comment_count": 5,
+                    "created_time": "2026-06-01T10:00:00Z",
+                },
+                {
+                    "id": "456",
+                    "type": "ARTICLE_CREATED",
+                    "title": "深度好文",
+                    "url": "https://zhuanlan.zhihu.com/p/456",
+                    "excerpt": "",
+                    "voteup_count": 0,
+                    "comment_count": 0,
+                    "created_time": "",
+                },
+            ]
+            items, result = self.collector.fetch_homepage_recommend()
+
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["id"], "123")
+        self.assertEqual(items[0]["title"], "什么是 X?")
+        self.assertEqual(items[0]["excerpt"], "excerpt-text")
+        self.assertEqual(items[0]["voteup_count"], 100)
+        self.assertEqual(items[1]["type"], "ARTICLE_CREATED")
+        # 首页推荐流是单次快照 → NO_MORE
+        self.assertEqual(result.status, CollectorStatus.NO_MORE)
+
+    # ── UT-HP-004: 写库时 source_type=recommend（关键！区分于关注动态） ──
+    def test_save_to_recommend_uses_recommend_source_type(self):
+        """UT-HP-004: 首页推荐写库时 source_type='recommend', source_name='知乎首页推荐'"""
+        with patch("collectors.zhihu.collector.RecommenderEngine"), \
+             patch("collectors.zhihu.collector.calculate_content_status",
+                   return_value="pending"), \
+             patch.object(ZhihuCollector, "_ensure_recommend_source",
+                          return_value=42) as mock_ensure, \
+             patch("collectors.zhihu.collector.RecommendContent") as mock_rc_cls:
+            mock_db = MagicMock()
+            # URL 不存在 → 不去重 → 走写入
+            # 共享 query mock：支持 .filter().exists() 和 .scalar() 两条 chain
+            # 实际代码:
+            #   db.query(db.query(RecommendContent).filter(...).exists()).scalar()
+            # 两次 db.query() 返回同一个 mock 即可
+            shared_query = MagicMock()
+            shared_query.scalar.return_value = False  # URL 不存在
+            mock_db.query.return_value = shared_query
+
+            ok = self.collector._save_to_recommend(
+                mock_db,
+                {
+                    "id": "999",
+                    "type": "QUESTION_CREATED",
+                    "title": "首页推荐样例",
+                    "url": "https://www.zhihu.com/question/999",
+                    "excerpt": "desc",
+                    "created_time": "2026-06-01T00:00:00Z",
+                },
+                source_type=HOMEPAGE_SOURCE_TYPE,
+                source_name=HOMEPAGE_SOURCE_NAME,
+            )
+
+        self.assertTrue(ok)
+        mock_ensure.assert_called_once()
+        # _ensure_recommend_source(db, source_type="recommend", name=..., url=...)
+        # 调用用的是 keyword args（实际生产代码这么写）
+        ensure_kwargs = mock_ensure.call_args.kwargs
+        self.assertEqual(ensure_kwargs["source_type"], "recommend")
+        self.assertEqual(ensure_kwargs["name"], "知乎首页推荐")
+        # 写入的 RecommendContent 字段正确
+        mock_rc_cls.assert_called_once()
+        written_kwargs = mock_rc_cls.call_args.kwargs
+        self.assertEqual(written_kwargs["source_type"], "recommend")
+        self.assertEqual(written_kwargs["source_name"], "知乎首页推荐")
+        self.assertEqual(written_kwargs["source_id"], 42)
+        # tags 包含 source_type（区分于关注动态的 ["zhihu"]）
+        self.assertIn("recommend", written_kwargs["tags"])
+
+    # ── UT-HP-005: _fetch_and_save_homepage_recommend 集成 ──
+    def test_fetch_and_save_homepage_recommend_integration(self):
+        """UT-HP-005: _fetch_and_save_homepage_recommend 集成 — 拉取 → 去重 → 写库"""
+        with patch.object(
+            ZhihuCollector, "fetch_homepage_recommend"
+        ) as mock_fetch, patch.object(
+            ZhihuCollector, "_save_to_recommend", return_value=True
+        ) as mock_save, patch.object(
+            ZhihuCollector, "_ensure_recommend_source", return_value=7
+        ):
+            mock_fetch.return_value = (
+                [
+                    {"id": "1", "url": "https://www.zhihu.com/question/1", "title": "t1"},
+                    {"id": "2", "url": "https://www.zhihu.com/question/2", "title": "t2"},
+                ],
+                SyncResult(status=CollectorStatus.NO_MORE),
+            )
+            mock_db = MagicMock()
+            new_count = self.collector._fetch_and_save_homepage_recommend(mock_db)
+
+        self.assertEqual(new_count, 2)
+        # 写库时 source_type/source_name 都传正确
+        self.assertEqual(mock_save.call_count, 2)
+        for call in mock_save.call_args_list:
+            kwargs = call.kwargs
+            self.assertEqual(kwargs["source_type"], "recommend")
+            self.assertEqual(kwargs["source_name"], "知乎首页推荐")
+
+    def test_fetch_and_save_homepage_recommend_empty_adapter(self):
+        """UT-HP-005b: adapter 返回空列表时返回 0，不写库"""
+        with patch.object(
+            ZhihuCollector, "fetch_homepage_recommend"
+        ) as mock_fetch, patch.object(
+            ZhihuCollector, "_save_to_recommend"
+        ) as mock_save:
+            mock_fetch.return_value = (
+                [],
+                SyncResult(status=CollectorStatus.NO_MORE),
+            )
+            mock_db = MagicMock()
+            new_count = self.collector._fetch_and_save_homepage_recommend(mock_db)
+
+        self.assertEqual(new_count, 0)
+        mock_save.assert_not_called()
+
+    def test_fetch_and_save_homepage_recommend_adapter_error(self):
+        """UT-HP-005c: adapter 返回 ERROR 时不写库，返回 0"""
+        with patch.object(
+            ZhihuCollector, "fetch_homepage_recommend"
+        ) as mock_fetch, patch.object(
+            ZhihuCollector, "_save_to_recommend"
+        ) as mock_save:
+            mock_fetch.return_value = (
+                [],
+                SyncResult(
+                    status=CollectorStatus.ERROR,
+                    error_message="autocli 调用失败",
+                ),
+            )
+            mock_db = MagicMock()
+            new_count = self.collector._fetch_and_save_homepage_recommend(mock_db)
+
+        self.assertEqual(new_count, 0)
+        mock_save.assert_not_called()
 
 
 if __name__ == "__main__":
