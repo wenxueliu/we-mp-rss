@@ -22,6 +22,17 @@ INCREMENTAL_LIMIT = 50
 FULL_LIMIT = 500
 PAGE_SIZE = 20
 
+# B 站收藏夹中视频被删除/失效时，title 会被占位成下列值之一。
+# 这些条目入库后点开就是 B 站"出错啦"页面，影响推荐质量。
+# 在采集侧过滤，避免脏数据进 recommend_contents。
+BILI_INVALID_TITLE_BLACKLIST = frozenset({
+    "已失效视频",
+    "视频已失效",
+    "已删除",
+    "视频已删除",
+    "该视频已被删除",
+})
+
 
 class BilibiliFavoriteCollector(BaseCollector):
     """B站收藏夹数据采集器
@@ -313,6 +324,16 @@ class BilibiliFavoriteCollector(BaseCollector):
         """
         url = item_data.get("url", "").strip()
         if not url:
+            return False
+
+        # 过滤 B 站失效视频：title 占位成 "已失效视频" 等黑名单值的条目
+        # 跳过后不入库，避免推荐卡片点开跳到 B 站"出错啦"页面
+        title = (item_data.get("title") or "").strip()
+        if title in BILI_INVALID_TITLE_BLACKLIST:
+            logger.info(
+                "跳过 B 站失效视频: folder=%s url=%s title=%r",
+                folder_name, url, title,
+            )
             return False
 
         # URL 去重

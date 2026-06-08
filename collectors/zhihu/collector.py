@@ -4,6 +4,7 @@ import logging
 import re
 from datetime import datetime, timezone
 from typing import Optional
+from urllib.parse import urlparse, urlunparse
 
 from sqlalchemy.exc import IntegrityError
 
@@ -21,6 +22,32 @@ logger = logging.getLogger(__name__)
 INCREMENTAL_LIMIT = 50
 FULL_LIMIT = 1000
 PAGE_SIZE = 50
+
+
+def _normalize_zhihu_url(u: str) -> tuple[str, str]:
+    """规范化 autocli 返回的知乎 url.
+
+    autocli 偶尔返回形如 `https://www.zhihu.com//zhuanlan.zhihu.com/p/xxx`
+    的拼接错误（host+path 之间多了一个 /），点开直接 404。
+    此函数在保存前做防御性归一：path 开头是 // 时，把外层 host 剥掉，
+    用 path 里嵌入的 host 作为正式 netloc。
+
+    Returns:
+        (new_url, reason) — reason 为空表示未改动。
+    """
+    if not u:
+        return u, ""
+    try:
+        p = urlparse(u)
+    except Exception:
+        return u, ""
+    if p.path.startswith("//"):
+        # 用 https 强制再解析一次 path 段，剥掉前缀 host
+        inner = urlparse("https:" + p.path)
+        if inner.netloc and inner.path.startswith("/"):
+            fixed = urlunparse(("https", inner.netloc, inner.path, "", "", ""))
+            return fixed, "deduped_double_slash"
+    return u, ""
 
 # 401/403 鉴权失败的友好提示。BaseCollector.sync() 触发的采集任务会
 # 把该字符串写入 collector_sync_metadata.error_message，前端可据此
@@ -40,6 +67,19 @@ ZHIHU_TOKEN_MISSING_MSG = (
     "获取当前用户（zhihu/whoami adapter），无需手动配置。"
     "如需手动指定，编辑 config.yaml 设置 "
     "cfg.timer_framework.platforms.zhihu.owner_token（值为 url_token，如 liu-wen-xue）。"
+)
+
+# autocli daemon 持续返回空数据的友好提示。
+# 触发：followings 数量正常,但 new_count 远低于预期(每个用户都空)。
+# 根因：autocli daemon 浏览器 tab 状态失效(Chrome DevTools 422 "No tab with id"),
+#       子进程 returncode=0 + stdout=[] + stderr 通常为空,shiji retry 救不回。
+# 修法(运维侧,不在 shiji 范围):重启 autocli daemon,或在 Chrome 里重新打开
+# 知乎任意页面让 autocli 重建 tab。
+ZHIHU_AUTOCLI_FLAKE_MSG = (
+    "autocli daemon 持续返回空数据:每个关注用户都拿到 0 条动态,但调用 returncode=0。"
+    "通常是 autocli 浏览器 tab 状态失效(Chrome DevTools \"No tab with id\")。"
+    "修法:在 Chrome 里重新打开知乎任意页面让 autocli 重建 tab,"
+    "或在终端重启 autocli daemon 后再触发一次全量采集。"
 )
 
 
@@ -391,6 +431,25 @@ class ZhihuCollector(BaseCollector):
                 else:
                     logger.debug("用户 %s 全量模式遇重复，继续下一个", user_token)
 
+        # autocli daemon flake 检测:followings 数量正常(>=3)但 new_count
+        # 远小于 followings 数量(每个用户都空)→ 大概率 autocli tab 状态失效
+        # 导致 19/20 用户返回空。这种情况不能静默 SUCCESS,要明确告诉用户。
+        if (
+            sync_type == SyncType.FULL
+            and len(followings) >= 3
+            and new_count < max(1, len(followings) // 3)
+        ):
+            logger.warning(
+                "知乎全量采集疑似 autocli flake: followings=%d, new_count=%d (远低于预期)",
+                len(followings), new_count,
+            )
+            db.close()
+            return SyncResult(
+                status=CollectorStatus.ERROR,
+                items_fetched=new_count,
+                error_message=ZHIHU_AUTOCLI_FLAKE_MSG,
+            )
+
         db.close()
         return SyncResult(
             status=last_status,
@@ -522,6 +581,16 @@ class ZhihuCollector(BaseCollector):
         url = (activity_data.get("url") or "").strip()
         if not url:
             return False
+
+        # 防御性归一：autocli 偶尔会返回 host+path 拼接错误的 url
+        # （如 https://www.zhihu.com//zhuanlan.zhihu.com/p/xxx）
+        normalized_url, norm_reason = _normalize_zhihu_url(url)
+        if norm_reason:
+            logger.warning(
+                "知乎 url 规范化: %s -> %s (reason=%s, 活动 id=%s)",
+                url, normalized_url, norm_reason, activity_data.get("id"),
+            )
+            url = normalized_url
 
         # URL 去重
         exists = db.query(
