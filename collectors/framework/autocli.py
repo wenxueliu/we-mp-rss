@@ -42,6 +42,18 @@ _AUTH_ERROR_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Transient flake 错误识别（autocli daemon 浏览器 tab/CDP 异常，subprocess
+# 退出码常常是 0 + 空 stdout，但实际数据未拿到）。匹配：
+#   - `No tab with id: 1558321342.`  (Chrome DevTools HTTP 422)
+#   - `Tab no longer exists`        (FQA 已知)
+#   - `Failed to fetch`             (FQA 已知)
+#   - `Browser step failed, retrying` (autocli 内部重试信号)
+# 出现这些 + 空 stdout 应视为 flake 走重试路径，不要让调用方误以为成功。
+_FLAKE_PATTERN = re.compile(
+    r"No tab with id|Tab no longer exists|Failed to fetch|Browser step failed",
+    re.IGNORECASE,
+)
+
 
 def is_auth_error(stderr: str) -> bool:
     """判断 autocli 错误输出是否包含 401/403 鉴权失败。
@@ -58,6 +70,24 @@ def is_auth_error(stderr: str) -> bool:
     if not stderr:
         return False
     return bool(_AUTH_ERROR_PATTERN.search(stderr))
+
+
+def is_transient_flake(stderr: str) -> bool:
+    """判断 autocli 输出是否包含 transient daemon flake。
+
+    autocli daemon 浏览器 tab 状态失效/CDP 异常时,subprocess 常返回
+    returncode=0 + stdout=[] + stderr 含上述 pattern。shell 层认为
+    成功,但实际数据未拿到。调用方不应据此判定 NO_MORE/空状态。
+
+    Args:
+        stderr: autocli 子进程返回的 stderr 字符串。
+
+    Returns:
+        True 表示错误是 transient flake。
+    """
+    if not stderr:
+        return False
+    return bool(_FLAKE_PATTERN.search(stderr))
 
 
 def run_autocli(
@@ -107,21 +137,35 @@ def run_autocli(
             return -1, "", f"autocli not found: {e}"
         else:
             if result.returncode == 0:
-                if attempt > 1:
-                    logger.info(
-                        "autocli recovered on attempt %d/%d: %s",
+                # 关键修复：autocli 内部 retry 后可能 returncode=0 + stdout=[]
+                # + stderr 含 "No tab with id" 等 flake 模式 —— shell 层认
+                # 为成功,实际数据未拿到。识别这种情况走重试路径,不要直接 return。
+                if is_transient_flake(result.stderr) and not (result.stdout or "").strip():
+                    last_rc = 0
+                    last_stdout = result.stdout or ""
+                    last_stderr = result.stderr or ""
+                    logger.warning(
+                        "autocli returned empty with flake stderr (attempt %d/%d): %s | stderr=%s",
                         attempt, max_attempts, summary,
+                        last_stderr[:200].strip() or "(empty)",
                     )
-                return 0, result.stdout, result.stderr
-
-            last_rc = result.returncode
-            last_stdout = result.stdout
-            last_stderr = result.stderr or ""
-            logger.warning(
-                "autocli failed (attempt %d/%d, rc=%d): %s | stderr=%s",
-                attempt, max_attempts, result.returncode, summary,
-                last_stderr[:200].strip() or "(empty)",
-            )
+                    # 落到底部 sleep + 下一轮重试
+                else:
+                    if attempt > 1:
+                        logger.info(
+                            "autocli recovered on attempt %d/%d: %s",
+                            attempt, max_attempts, summary,
+                        )
+                    return 0, result.stdout, result.stderr
+            else:
+                last_rc = result.returncode
+                last_stdout = result.stdout
+                last_stderr = result.stderr or ""
+                logger.warning(
+                    "autocli failed (attempt %d/%d, rc=%d): %s | stderr=%s",
+                    attempt, max_attempts, result.returncode, summary,
+                    last_stderr[:200].strip() or "(empty)",
+                )
 
         # 末次失败后不再 sleep
         if attempt >= max_attempts:
