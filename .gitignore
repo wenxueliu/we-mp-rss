@@ -39,3 +39,6 @@ web_ui/test-*.png
 web_ui/_context-output/
 web_ui/playwright-report/
 web_ui/test-results/
+
+# Poetry 化后通过 pip 安装依赖,不再需要本地 binary
+bin/
