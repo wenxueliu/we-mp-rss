@@ -42,3 +42,7 @@ web_ui/test-results/
 
 # Poetry 化后通过 pip 安装依赖,不再需要本地 binary
 bin/
+
+# Expo UI 改造后 (559e5251) 主题切换功能内联到 web_ui/src/,不再使用
+# 此独立文件;但部分 build 流程可能仍会生成,永久屏蔽防污染
+static/js/theme.js
