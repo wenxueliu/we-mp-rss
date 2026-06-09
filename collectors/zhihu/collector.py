@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from collectors.framework.autocli import is_auth_error, run_autocli
 from collectors.framework.base import BaseCollector, SyncResult
 from collectors.framework.enums import SyncType, CollectorStatus
+from collectors.zhihu import recommend_webbridge
 from core.models.zhihu_following import ZhihuFollowing
 from core.recommend.models import RecommendSource, RecommendContent
 from core.recommend.engine import RecommenderEngine, calculate_content_status
@@ -23,7 +24,7 @@ INCREMENTAL_LIMIT = 50
 FULL_LIMIT = 1000
 PAGE_SIZE = 50
 
-# 知乎首页推荐流（autocli zhihu recommend）每次拉取上限。
+# 知乎首页推荐流（Kimi WebBridge → 知乎首页 TopStory 卡片）每次拉取上限。
 # 首页推荐是单次快照，不分页；保留与 INCREMENTAL_LIMIT 一致便于统一调度。
 HOMEPAGE_RECOMMEND_LIMIT = 50
 
@@ -366,9 +367,13 @@ class ZhihuCollector(BaseCollector):
         self,
         limit: int = HOMEPAGE_RECOMMEND_LIMIT,
     ) -> tuple[list[dict], SyncResult]:
-        """拉取知乎首页推荐流（autocli zhihu recommend）
+        """拉取知乎首页推荐流（Kimi WebBridge → 复用浏览器登录态）
 
-        与 fetch_activities 的区别：
+        历史：原走 autocli zhihu recommend (YAML adapter)，因 autocli daemon
+        tab 状态失效问题被替换为 Kimi WebBridge HTTP 接口实现。详见
+        collectors/zhihu/recommend_webbridge.py。
+
+        与 fetch_activities 的区别（不变）：
         - 不需要 user_token（首页推荐是平台级，不绑定具体用户）
         - 一次性快照，adapter 不分页（NO_MORE）
         - 写库时 source_type="recommend"（区分于关注动态的 "zhihu"）
@@ -376,13 +381,29 @@ class ZhihuCollector(BaseCollector):
         Returns:
             (items, sync_result): items 列表元素结构与 fetch_activities 一致
         """
-        args = ["zhihu", "recommend", "-f", "json", "--limit", str(limit)]
-        data = self._run_autocli(args)
+        try:
+            data = recommend_webbridge.fetch_recommend(limit=limit)
+        except recommend_webbridge.WebBridgeUnavailable as e:
+            logger.error("知乎首页推荐采集失败 — WebBridge 不可用: %s", e)
+            return [], SyncResult(
+                status=CollectorStatus.ERROR,
+                error_message=(
+                    "知乎首页推荐采集失败：Kimi WebBridge daemon 不可用。"
+                    "请检查 ~/.kimi-webbridge/bin/kimi-webbridge status。"
+                ),
+            )
+        except recommend_webbridge.WebBridgeError as e:
+            logger.error("知乎首页推荐采集失败 — WebBridge 异常: %s", e)
+            return [], SyncResult(
+                status=CollectorStatus.ERROR,
+                error_message=f"知乎首页推荐采集失败：{e}",
+            )
+
         # 注意：先校验类型再校验长度。空列表是合法的 NO_MORE，不是 ERROR。
         if not isinstance(data, list):
             return [], SyncResult(
                 status=CollectorStatus.ERROR,
-                error_message="autocli 调用失败",
+                error_message="WebBridge 返回非 list",
             )
         if len(data) == 0:
             return [], SyncResult(status=CollectorStatus.NO_MORE)

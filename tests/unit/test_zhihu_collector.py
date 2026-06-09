@@ -347,9 +347,10 @@ class TestZhihuHomepageRecommend(unittest.TestCase):
     """UT-HP-001~005: ZhihuCollector.fetch_homepage_recommend + 集成
 
     覆盖：
-    - autocli zhihu recommend --limit N 调用
-    - adapter ERROR 路径（autocli 失败）
-    - adapter 空列表路径
+    - Kimi WebBridge fetch_recommend 调用（limit 透传）
+    - WebBridge 不可用 / 抛 WebBridgeError → ERROR
+    - adapter 空列表路径 → NO_MORE
+    - 正常返回 item 列表 → 字段映射正确
     - 写库时 source_type=recommend（区分于关注动态的 zhihu）
     - _fetch_and_save_homepage_recommend 集成：URL 去重 + 推荐引擎调用
     """
@@ -357,49 +358,68 @@ class TestZhihuHomepageRecommend(unittest.TestCase):
     def setUp(self):
         self.collector = ZhihuCollector()
 
-    # ── UT-HP-001: autocli 命令拼装正确 ──
-    def test_fetch_homepage_recommend_invokes_autocli_with_limit(self):
-        """UT-HP-001: fetch_homepage_recommend 调 autocli zhihu recommend --limit 50"""
-        with patch.object(ZhihuCollector, "_run_autocli") as mock_run_autocli:
-            mock_run_autocli.return_value = []  # 空列表 → NO_MORE
+    # ── UT-HP-001: WebBridge 调用 + limit 透传 ──
+    def test_fetch_homepage_recommend_invokes_webbridge_with_limit(self):
+        """UT-HP-001: fetch_homepage_recommend 调 recommend_webbridge.fetch_recommend(limit=50)"""
+        with patch(
+            "collectors.zhihu.collector.recommend_webbridge.fetch_recommend"
+        ) as mock_fetch:
+            mock_fetch.return_value = []  # 空列表 → NO_MORE
             items, result = self.collector.fetch_homepage_recommend()
 
-        # autocli 命令: zhihu recommend -f json --limit 50
-        mock_run_autocli.assert_called_once()
-        called_args = mock_run_autocli.call_args[0][0]
-        self.assertEqual(called_args, ["zhihu", "recommend", "-f", "json", "--limit", "50"])
-        # 空列表 → NO_MORE
+        mock_fetch.assert_called_once_with(limit=50)
         self.assertEqual(items, [])
         self.assertEqual(result.status, CollectorStatus.NO_MORE)
         # 默认 limit 常量是 50
         self.assertEqual(HOMEPAGE_RECOMMEND_LIMIT, 50)
 
     def test_fetch_homepage_recommend_honors_custom_limit(self):
-        """UT-HP-001b: 自定义 limit 透传到 autocli"""
-        with patch.object(ZhihuCollector, "_run_autocli") as mock_run_autocli:
-            mock_run_autocli.return_value = []
+        """UT-HP-001b: 自定义 limit 透传到 webbridge"""
+        with patch(
+            "collectors.zhihu.collector.recommend_webbridge.fetch_recommend"
+        ) as mock_fetch:
+            mock_fetch.return_value = []
             self.collector.fetch_homepage_recommend(limit=10)
 
-        called_args = mock_run_autocli.call_args[0][0]
-        self.assertEqual(called_args[-2:], ["--limit", "10"])
+        mock_fetch.assert_called_once_with(limit=10)
 
-    # ── UT-HP-002: adapter ERROR 路径 ──
-    def test_fetch_homepage_recommend_error_on_autocli_failure(self):
-        """UT-HP-002: autocli 调用失败（返回空 dict / 非 list）→ ERROR"""
-        with patch.object(ZhihuCollector, "_run_autocli") as mock_run_autocli:
-            # autocli 失败时 _run_autocli 返回 {}
-            mock_run_autocli.return_value = {}
+    # ── UT-HP-002: WebBridge 异常路径 ──
+    def test_fetch_homepage_recommend_error_on_webbridge_unavailable(self):
+        """UT-HP-002a: WebBridge daemon 不可达 → ERROR + 友好提示"""
+        from collectors.zhihu.recommend_webbridge import WebBridgeUnavailable
+
+        with patch(
+            "collectors.zhihu.collector.recommend_webbridge.fetch_recommend",
+            side_effect=WebBridgeUnavailable("daemon down"),
+        ):
             items, result = self.collector.fetch_homepage_recommend()
 
         self.assertEqual(items, [])
         self.assertEqual(result.status, CollectorStatus.ERROR)
-        self.assertIn("autocli", result.error_message or "")
+        self.assertIn("WebBridge", result.error_message or "")
+        self.assertIn("kimi-webbridge status", result.error_message or "")
+
+    def test_fetch_homepage_recommend_error_on_webbridge_error(self):
+        """UT-HP-002b: WebBridge action 失败 / 页面解析失败 → ERROR"""
+        from collectors.zhihu.recommend_webbridge import ZhihuPageError
+
+        with patch(
+            "collectors.zhihu.collector.recommend_webbridge.fetch_recommend",
+            side_effect=ZhihuPageError("evaluate value 不是合法 JSON"),
+        ):
+            items, result = self.collector.fetch_homepage_recommend()
+
+        self.assertEqual(items, [])
+        self.assertEqual(result.status, CollectorStatus.ERROR)
+        self.assertIn("evaluate", result.error_message or "")
 
     # ── UT-HP-003: 正常返回 item 列表 ──
     def test_fetch_homepage_recommend_parses_items(self):
         """UT-HP-003: 正常返回时正确解析 item dict"""
-        with patch.object(ZhihuCollector, "_run_autocli") as mock_run_autocli:
-            mock_run_autocli.return_value = [
+        with patch(
+            "collectors.zhihu.collector.recommend_webbridge.fetch_recommend"
+        ) as mock_fetch:
+            mock_fetch.return_value = [
                 {
                     "id": "123",
                     "type": "QUESTION_CREATED",
