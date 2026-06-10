@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from collectors.framework.autocli import is_auth_error, run_autocli
 from collectors.framework.base import BaseCollector, SyncResult
 from collectors.framework.enums import SyncType, CollectorStatus
-from collectors.zhihu import recommend_webbridge
+from collectors.zhihu import recommend_webbridge, following_webbridge, activities_webbridge
 from core.models.zhihu_following import ZhihuFollowing
 from core.recommend.models import RecommendSource, RecommendContent
 from core.recommend.engine import RecommenderEngine, calculate_content_status
@@ -166,6 +166,11 @@ class ZhihuCollector(BaseCollector):
 
         Args:
             user_token: 当前用户的 token（如果为 None，从配置或数据库获取）
+
+        实现: 通过 Kimi WebBridge 调知乎 followees API 拿全 (替代原 autocli DOM evaluate,
+        详见 collectors/zhihu/following_webbridge.py)。原 autocli 走 DOM 抓取,
+        受前端 IntersectionObserver lazy load 影响, 单次只拿 20 个; WebBridge
+        浏览器内 fetch 调 API 翻页可拿全 (本机验证 193 个关注用户 3 秒翻完)。
         """
         if not user_token:
             db = DB.get_session()
@@ -175,19 +180,14 @@ class ZhihuCollector(BaseCollector):
             logger.error("未设置 user_token，无法获取关注列表")
             return []
 
-        data = self._run_autocli(["zhihu", "following", user_token, "--all", "true", "-f", "json"])
-        if isinstance(data, list):
-            return [
-                {
-                    "user_id": item.get("id", ""),
-                    "name": item.get("name", ""),
-                    "url_token": item.get("url_token", ""),
-                    "avatar": item.get("avatar_url", ""),
-                    "headline": item.get("headline", ""),
-                }
-                for item in data
-            ]
-        return []
+        try:
+            return following_webbridge.fetch_followings(owner_token=user_token)
+        except following_webbridge.WebBridgeUnavailable as e:
+            logger.error("知乎关注列表采集失败 — WebBridge 不可用: %s", e)
+            return []
+        except following_webbridge.WebBridgeError as e:
+            logger.error("知乎关注列表采集失败 — WebBridge 异常: %s", e)
+            return []
 
     def fetch_collections(
         self,
@@ -324,23 +324,49 @@ class ZhihuCollector(BaseCollector):
         cursor: Optional[str] = None,
         limit: int = 20,
     ) -> tuple[list[dict], SyncResult]:
-        """获取用户的动态（支持游标分页）"""
-        args = ["zhihu", "activities", user_token, "-f", "json", "--limit", str(limit)]
-        if cursor:
-            args.extend(["--after_id", str(cursor)])
-        data = self._run_autocli(args)
-        if not data or not isinstance(data, list):
-            return [], SyncResult(status=CollectorStatus.ERROR, error_message="autocli 调用失败")
+        """获取用户的动态（合并 answers+articles+pins 三 API, 按时间倒序）
 
-        if len(data) == 0:
+        cursor 语义:
+          - cursor=None:    拿"该用户最近 limit 条"活动 (按时间倒序)
+          - cursor=非空:   返空 + NO_MORE (WebBridge 端不支持 deep pagination,
+                           让 _fetch_user_activities_with_limit 框架退出 while 循环)
+
+        实现: 通过 Kimi WebBridge 并发调 /api/v4/members/<token>/answers +
+        /articles + /pins 三个 API, 合并按 created_time 倒序, 截前 limit 条。
+        替代原 autocli DOM evaluate (受 IntersectionObserver lazy load 影响
+        翻页不可靠, 且 /activities API 已下线返空)。
+        """
+        if cursor is not None:
+            # WebBridge 单次拿前 limit 条, 不支持 deep pagination。
+            # 第二次 caller 调 (传 cursor) 返空 + NO_MORE, 让框架退出 while 循环。
             return [], SyncResult(status=CollectorStatus.NO_MORE)
 
-        # Read cursor from last item's _cursor field
-        last_item = data[-1]
-        next_cursor = last_item.get("_cursor")
-        is_end = last_item.get("_is_end", True)
+        try:
+            items = activities_webbridge.fetch_activities(
+                user_token=user_token, cursor=None, limit=limit,
+            )
+        except activities_webbridge.WebBridgeUnavailable as e:
+            logger.error("知乎动态采集失败 — WebBridge 不可用: %s", e)
+            return [], SyncResult(
+                status=CollectorStatus.ERROR,
+                error_message=(
+                    "知乎动态采集失败：Kimi WebBridge daemon 不可用。"
+                    "请检查 ~/.kimi-webbridge/bin/kimi-webbridge status。"
+                ),
+            )
+        except activities_webbridge.WebBridgeError as e:
+            logger.error("知乎动态采集失败 — WebBridge 异常: %s", e)
+            return [], SyncResult(
+                status=CollectorStatus.ERROR,
+                error_message=f"知乎动态采集失败：{e}",
+            )
 
-        # Remove internal pagination fields from items
+        # 空列表是合法的 NO_MORE (该用户没活动)
+        if not items:
+            return [], SyncResult(status=CollectorStatus.NO_MORE)
+
+        # 字段映射: WebBridge 字段 → collector 接口契约
+        # (原 autocli 期望 created_at, WebBridge 返 created_time; 统一改名)
         activities = [
             {
                 "id": item.get("id", ""),
@@ -352,16 +378,15 @@ class ZhihuCollector(BaseCollector):
                 "comment_count": item.get("comment_count", 0),
                 "created_at": item.get("created_time", ""),
             }
-            for item in data
+            for item in items
         ]
 
-        if is_end:
-            return activities, SyncResult(status=CollectorStatus.NO_MORE)
-        else:
-            return activities, SyncResult(
-                status=CollectorStatus.SUCCESS,
-                cursor=next_cursor,
-            )
+        # 返 items + SUCCESS + last_id 作为 cursor (caller 第二次调走 NO_MORE 分支)
+        last_cursor = activities[-1]["id"] if activities else None
+        return activities, SyncResult(
+            status=CollectorStatus.SUCCESS,
+            cursor=last_cursor,
+        )
 
     def fetch_homepage_recommend(
         self,
