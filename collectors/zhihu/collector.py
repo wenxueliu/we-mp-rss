@@ -328,22 +328,33 @@ class ZhihuCollector(BaseCollector):
 
         cursor 语义:
           - cursor=None:    拿"该用户最近 limit 条"活动 (按时间倒序)
-          - cursor=非空:   返空 + NO_MORE (WebBridge 端不支持 deep pagination,
-                           让 _fetch_user_activities_with_limit 框架退出 while 循环)
+          - cursor=非空:   cursor 格式 "id|created_time_iso", 拿"created_time < 该时间"
+                           的 limit 条 (按时间倒序), 实现 FULL 模式真翻页。
 
         实现: 通过 Kimi WebBridge 并发调 /api/v4/members/<token>/answers +
         /articles + /pins 三个 API, 合并按 created_time 倒序, 截前 limit 条。
+        - cursor=None 时, WebBridge 限 max_pages_per_type=3 (够 180 条/用户,
+          覆盖 INCREMENTAL_LIMIT=50/用户)
+        - cursor 非空时, WebBridge 拉全量 (max_pages_per_type=None) + 过滤
+          created_time < cursor_time, 翻到 is_end 自动停
         替代原 autocli DOM evaluate (受 IntersectionObserver lazy load 影响
         翻页不可靠, 且 /activities API 已下线返空)。
         """
-        if cursor is not None:
-            # WebBridge 单次拿前 limit 条, 不支持 deep pagination。
-            # 第二次 caller 调 (传 cursor) 返空 + NO_MORE, 让框架退出 while 循环。
-            return [], SyncResult(status=CollectorStatus.NO_MORE)
+        cursor_time = None
+        if cursor:
+            # cursor 格式: "id|created_time_iso"
+            # 解析失败时回退到 None (退化为拿前 limit, 跟 cursor=None 行为一致)
+            parts = cursor.split("|", 1)
+            if len(parts) == 2 and parts[1]:
+                cursor_time = parts[1]
 
         try:
-            items = activities_webbridge.fetch_activities(
-                user_token=user_token, cursor=None, limit=limit,
+            items, meta = activities_webbridge.fetch_activities(
+                user_token=user_token,
+                cursor=None,  # 兼容字段, 实际不读
+                limit=limit,
+                max_pages_per_type=None,  # FULL 翻页需要拉全量
+                cursor_time=cursor_time,
             )
         except activities_webbridge.WebBridgeUnavailable as e:
             logger.error("知乎动态采集失败 — WebBridge 不可用: %s", e)
@@ -381,12 +392,12 @@ class ZhihuCollector(BaseCollector):
             for item in items
         ]
 
-        # 返 items + SUCCESS + last_id 作为 cursor (caller 第二次调走 NO_MORE 分支)
-        last_cursor = activities[-1]["id"] if activities else None
-        return activities, SyncResult(
-            status=CollectorStatus.SUCCESS,
-            cursor=last_cursor,
-        )
+        # cursor_next 格式: "id|created_time_iso" (跟 cursor 输入对齐)
+        last_item = activities[-1]
+        cursor_next = f"{last_item['id']}|{last_item['created_at']}"
+        is_end = bool(meta.get("is_end"))
+        status = CollectorStatus.NO_MORE if is_end else CollectorStatus.SUCCESS
+        return activities, SyncResult(status=status, cursor=cursor_next)
 
     def fetch_homepage_recommend(
         self,
@@ -619,16 +630,47 @@ class ZhihuCollector(BaseCollector):
         limit: int,
         sync_type: SyncType,
     ) -> tuple[list[dict], bool]:
-        """获取单个用户的动态，支持限制和重复检测
+        """获取单个用户的动态,支持限制和重复检测。
+
+        行为分流 (2026-06-11 改造,适配 WebBridge cursor 翻页):
+          - INCREMENTAL 模式: 只调一次 fetch_activities(cursor=None) 拿前 PAGE_SIZE
+            条。"最近 N 条"语义对增量足够 (INCREMENTAL_LIMIT=50,小于 WebBridge 单次
+            180 条上限);不让它真翻页,避免 fetch 满后继续翻历史消耗 token。
+          - FULL 模式: 真 while 翻页,cursor 用 "id|created_time" 格式串行翻,
+            直到 fetch 返 NO_MORE 或写满 limit。
+
+        seen_ids 防御性保留: 跨 fetch 累积,理论不会命中 (webbridge 不返重复 ID),
+        保留作防御。URL 重复靠 _save_to_recommend 的 url 列唯一约束去重。
 
         Returns:
-            (activities, stopped_by_duplicate)
+            (activities, stopped_by_duplicate) - stopped_by_duplicate 当前未使用
+            (保留接口契约,供未来 INCREMENTAL 重复检测用)
         """
         all_activities: list[dict] = []
         seen_ids: set[str] = set()
         cursor: Optional[str] = None
         stopped_by_duplicate = False
 
+        if sync_type == SyncType.INCREMENTAL:
+            # 增量模式: 只拿最近 PAGE_SIZE 条, 不翻页
+            activities, sync_result = self.fetch_activities(user_token, cursor=None, limit=PAGE_SIZE)
+            if not activities:
+                return [], False
+            for item in activities:
+                item_id = item.get("id", "")
+                if item_id and item_id in seen_ids:
+                    logger.debug("用户 %s 增量模式遇重复 ID=%s,跳过", user_token, item_id)
+                    continue
+                if item_id:
+                    seen_ids.add(item_id)
+                saved = self._save_to_recommend(db, item)
+                if saved:
+                    all_activities.append(item)
+                    if len(all_activities) >= limit:
+                        break
+            return all_activities[:limit], False
+
+        # FULL 模式: 真翻页
         while len(all_activities) < limit:
             activities, sync_result = self.fetch_activities(user_token, cursor=cursor, limit=PAGE_SIZE)
 
@@ -638,18 +680,12 @@ class ZhihuCollector(BaseCollector):
             for item in activities:
                 item_id = item.get("id", "")
                 if item_id and item_id in seen_ids:
-                    if sync_type == SyncType.INCREMENTAL:
-                        logger.debug("用户 %s遇到重复 ID=%s，停止", user_token, item_id)
-                        stopped_by_duplicate = True
-                        return all_activities[:limit], stopped_by_duplicate
-                    else:
-                        logger.debug("用户 %s 重复 ID=%s，跳过", user_token, item_id)
-                        continue
+                    logger.debug("用户 %s 全量模式遇重复 ID=%s,跳过", user_token, item_id)
+                    continue
 
                 if item_id:
                     seen_ids.add(item_id)
 
-                # 保存到数据库(写入 recommend_contents)
                 saved = self._save_to_recommend(db, item)
                 if saved:
                     all_activities.append(item)

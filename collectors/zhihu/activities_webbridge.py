@@ -41,6 +41,7 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
+from typing import Optional
 from urllib.request import Request, urlopen
 from urllib.error import URLError
 
@@ -59,7 +60,7 @@ PAGE_SIZE = 20
 # 已经覆盖关注流. 调大可拉到 10 页/类型 = 200 条/类型 = 600 条/用户, 但要
 # 配合调大 poll_max_s 防 timeout。
 DEFAULT_MAX_PAGES_PER_TYPE = 3
-DEFAULT_POLL_MAX_S = 60
+DEFAULT_POLL_MAX_S = 120  # 拉全量 (max_pages_per_type=None) 时 60s 不够, 实测高产用户 ~70-90s
 
 INCLUDE_ANSWERS = "data[*].is_normal,is_sticky,collapsed_by,suggest_edit,comment_count,can_comment,content,editable_content,voteup_count,reshipment_settings,comment_permission,created_time,updated_time,review_info,relevant_info,question.title,question.id,question.type,question.answer_count,question.comment_count,question.follower_count,question.relationship.is_following,question.relationship.is_following_creator,question.relationship.is_followed,question.relationship.can_cover,question.relationship.followers_count_v2,question.detail,question.excerpt,question.created_time,question.updated_time,question.badge,question.labels,question.label_info,question.topics,question.author.name,question.author.url_token,question.author.avatar_url,question.author.gender,question.author.user_type,question.author.follower_count"
 INCLUDE_ARTICLES = "data[*].comment_count,content,voteup_count,title,created,updated,excerpt,url,image_url,type,author.name,author.url_token,author.avatar_url,author.gender,author.user_type,author.follower_count"
@@ -154,6 +155,23 @@ START_FETCH_JS_TMPL = r"""
       return String(v);
     };
 
+    // 统一 created_time → ISO 字符串 (不带毫秒)。
+    // 知乎 3 个 API created_time 字段类型不统一:
+    //   - answers: u.created_time 是 Unix 秒数 (number) — 必须 *1000 + toISOString
+    //   - articles: u.created 是 Unix 秒数 (number)
+    //   - pins: u.created 是 Unix 秒数 (number)
+    // 字段都统一转 ISO, 让 cursor (created_time 比较) 和 sort (Date.parse) 跨 type 一致。
+    const toIsoTime = (ts) => {
+      if (ts == null || ts === '') return '';
+      if (typeof ts === 'number') {
+        return new Date(ts * 1000).toISOString().replace(/\.\d+Z$/, 'Z');
+      }
+      // 字符串: 假设是 ISO, 但剥掉毫秒保持一致
+      const d = new Date(ts);
+      if (isNaN(d.getTime())) return '';
+      return d.toISOString().replace(/\.\d+Z$/, 'Z');
+    };
+
     const apiConfigs = [
       {
         kind: 'answers',
@@ -167,7 +185,7 @@ START_FETCH_JS_TMPL = r"""
           excerpt: toText(u.excerpt || u.content).replace(/<[^>]+>/g, '').substring(0, 300),
           voteup_count: u.voteup_count || 0,
           comment_count: u.comment_count || 0,
-          created_time: u.created_time || '',
+          created_time: toIsoTime(u.created_time),
         }),
       },
       {
@@ -182,7 +200,7 @@ START_FETCH_JS_TMPL = r"""
           excerpt: toText(u.excerpt || u.content).replace(/<[^>]+>/g, '').substring(0, 300),
           voteup_count: u.voteup_count || 0,
           comment_count: u.comment_count || 0,
-          created_time: u.created ? new Date(u.created * 1000).toISOString().replace(/\.\d+Z$/, 'Z') : '',
+          created_time: toIsoTime(u.created),
         }),
       },
       {
@@ -199,13 +217,18 @@ START_FETCH_JS_TMPL = r"""
             excerpt: content.substring(0, 300),
             voteup_count: u.like_count || u.reaction_count || u.voteup_count || 0,
             comment_count: u.comment_count || 0,
-            created_time: u.created ? new Date(u.created * 1000).toISOString().replace(/\.\d+Z$/, 'Z') : '',
+            created_time: toIsoTime(u.created),
           };
         },
       },
     ];
 
     try {
+      // cursor 翻页: 拿"比 cursor_time 更老"的活动(ISO 字符串, 空=不限制)
+      const cursorTime = __CURSOR_TIME__;
+      const cursorMs = cursorTime ? (Date.parse(cursorTime) || 0) : 0;
+      window.__activitiesMeta.cursor_time = cursorTime || null;
+
       // 并发拉每种类型的第一页, 然后按 is_end 决定是否继续
       for (const cfg of apiConfigs) {
         let offset = 0;
@@ -222,14 +245,28 @@ START_FETCH_JS_TMPL = r"""
             window.__activitiesMeta.status_log.push(`${cfg.kind} p${page} empty, stop`);
             break;
           }
+          let pushedInThisPage = 0;
+          let filteredByCursor = 0;
           for (const u of items) {
             const item = cfg.extract(u);
             // 计算 _ts_ms 用于排序 (created_time 可能是 ISO 字符串或空)
             item._ts_ms = item.created_time ? Date.parse(item.created_time) || 0 : 0;
+            // cursor 过滤: 跳过 created_time >= cursor_time 的 (只看更老的)
+            if (cursorMs && item._ts_ms >= cursorMs) {
+              filteredByCursor += 1;
+              continue;
+            }
             all.push(item);
+            pushedInThisPage += 1;
           }
-          window.__activitiesMeta.per_type[cfg.kind] = (window.__activitiesMeta.per_type[cfg.kind] || 0) + items.length;
+          window.__activitiesMeta.per_type[cfg.kind] = (window.__activitiesMeta.per_type[cfg.kind] || 0) + pushedInThisPage;
           window.__activitiesMeta.pages += 1;
+          // 当 cursor 模式下某 page 全部条目都被 cursor 过滤掉,
+          // 说明已经翻到 cursor_time 之前, 此 type 提前"翻完"了 (避免拉空 page)
+          if (cursorMs && filteredByCursor === items.length) {
+            window.__activitiesMeta.status_log.push(`${cfg.kind} all ${items.length} filtered by cursor at p${page}, end`);
+            break;
+          }
           if (d.paging && d.paging.is_end) {
             window.__activitiesMeta.status_log.push(`${cfg.kind} is_end at p${page}`);
             break;
@@ -242,6 +279,23 @@ START_FETCH_JS_TMPL = r"""
       all.sort((a, b) => b._ts_ms - a._ts_ms);
       // 去掉内部 _ts_ms 字段
       for (const it of all) delete it._ts_ms;
+      // is_end 判定: 翻完所有 type 都见到"翻完"标记 → 真正翻完
+      // "翻完" 3 种合法标记 (任何一种):
+      //   - 'is_end at pN'           服务端 paging.is_end=true
+      //   - 'filtered by cursor'    cursor 翻页时该 page 全部被 cursor 过滤
+      //   - 'empty, stop'           page 0 就空 (该 type 0 条数据, 合法 NO_MORE)
+      // 'HTTP xxx, stop' 算 API 错误,**不**算 is_end
+      const statusLog = window.__activitiesMeta.status_log || [];
+      const isEnd = apiConfigs.every(cfg => {
+        return statusLog.some(s =>
+          s.startsWith(cfg.kind) && (
+            s.includes('is_end') ||
+            s.includes('filtered by cursor') ||
+            s.includes('empty, stop')
+          )
+        );
+      });
+      window.__activitiesMeta.is_end = isEnd;
       // 标记最后一条的 _is_end (在调用方截断后再设置, 这里先标整体)
       window.__activitiesAll = all;
     } catch (e) {
@@ -270,31 +324,39 @@ POLL_JS = r"""
 
 def fetch_activities(
     user_token: str,
-    cursor: str = None,  # noqa: ARG001 兼容原接口, 暂未用 (单次按时间合并返回前 limit 条)
+    cursor: str = None,  # noqa: ARG001 兼容原接口, 暂未用
     limit: int = 20,
-    max_pages_per_type: int = DEFAULT_MAX_PAGES_PER_TYPE,
+    max_pages_per_type: Optional[int] = DEFAULT_MAX_PAGES_PER_TYPE,
     poll_max_s: int = DEFAULT_POLL_MAX_S,
-) -> list[dict]:
+    cursor_time: Optional[str] = None,
+) -> tuple[list[dict], dict]:
     """通过 Kimi WebBridge 抓取知乎用户动态 (answers + articles + pins 合并)。
 
     流程:
       1. navigate https://www.zhihu.com/ (newTab=true, 拿登录态 cookie context)
       2. 启动 JS 异步 fetch 3 个 API, 合并按时间倒序, 写到 window.__activitiesAll
+         - cursor_time 非空时,过滤掉 created_time >= cursor_time 的 (只看更老)
       3. 轮询 window, 1s 一次
       4. close_tab 清理 (无论成败)
 
     Args:
         user_token:         知乎 url_token (被采集的用户, 不是 owner)
-        cursor:             兼容原接口, 暂未用 (本实现按时间合并返回前 limit 条)
+        cursor:             兼容原接口, 暂未用
         limit:              最多返回多少条 (前 N 条)
-        max_pages_per_type: 每个 API 类型最大翻页数 (20/页)
+        max_pages_per_type: 每个 API 类型最大翻页数 (20/页)。
+                            None = 不限, 拉全量到 is_end (用于 FULL 模式真翻页)。
         poll_max_s:         轮询超时秒
+        cursor_time:        ISO 时间字符串, 非空时只拿 created_time < cursor_time 的
+                            活动 (用于 cursor 翻页拿"上一页")。
 
     Returns:
-        list[dict]，字段同原 autocli zhihu activities 输出 (约定见模块 docstring):
-          {id, type, title, url, excerpt, voteup_count, comment_count, created_time,
-           _cursor, _is_end}
-        空列表表示: 该用户没活动 / 3 个 API 全失败 / 翻页超时。
+        (items, meta) tuple:
+          - items: list[dict],字段同原 autocli zhihu activities 输出 (约定见模块 docstring):
+              {id, type, title, url, excerpt, voteup_count, comment_count, created_time,
+               _cursor, _is_end}
+            空列表表示: 该用户没活动 / 3 个 API 全失败 / 翻页超时。
+          - meta: dict, 含 is_end / per_type / pages / status_log / cursor_time
+            - is_end: 三个 API 全部翻到 is_end (or cursor 过滤) 才 True
 
     Raises:
         WebBridgeUnavailable: daemon 未启动 / extension 未连接
@@ -306,6 +368,9 @@ def fetch_activities(
 
     session = f"{WEBBRIDGE_SESSION}-{user_token}-{int(time.time())}"
     group_title = f"{WEBBRIDGE_GROUP_TITLE} ({user_token})"
+
+    # max_pages_per_type=None → JS 用 Infinity 跑(直到 is_end / cursor 过滤停)
+    max_pages_js = "Infinity" if max_pages_per_type is None else str(max_pages_per_type)
 
     tab_opened = False
     try:
@@ -324,7 +389,8 @@ def fetch_activities(
         start_js = (START_FETCH_JS_TMPL
                     .replace("__USER__", json.dumps(user_token))
                     .replace("__PAGE_SIZE__", str(PAGE_SIZE))
-                    .replace("__MAX_PAGES__", str(max_pages_per_type))
+                    .replace("__MAX_PAGES__", max_pages_js)
+                    .replace("__CURSOR_TIME__", json.dumps(cursor_time or ""))
                     # include 是 JSONPath 字符串, 需保留外层双引号作为合法 JS string literal
                     # (不能 [1:-1] 去引号, 否则 JS 解析器扫到 data[*] 的 * 报 SyntaxError)
                     .replace("__INCLUDE_ANSWERS__", json.dumps(INCLUDE_ANSWERS))
@@ -333,7 +399,8 @@ def fetch_activities(
         ev = _post("evaluate", {"code": start_js}, session=session)
         if ev.get("type") != "string":
             raise WebBridgeError(f"start evaluate 类型异常: {ev}")
-        logger.info("activities fetch 启动: %s", ev.get("value"))
+        logger.info("activities fetch 启动: %s (cursor_time=%s, max_pages=%s)",
+                    ev.get("value"), cursor_time or "null", max_pages_js)
 
         result = None
         meta = {}
@@ -350,10 +417,11 @@ def fetch_activities(
             meta = r.get("meta", {})
             if i % 3 == 0:
                 logger.info(
-                    "activities 轮询 [%ds] per_type=%s pages=%s | last log: %s",
+                    "activities 轮询 [%ds] per_type=%s pages=%s is_end=%s | last log: %s",
                     i + 1,
                     json.dumps(meta.get("per_type", {}), ensure_ascii=False),
                     meta.get("pages", "?"),
+                    meta.get("is_end", "?"),
                     (meta.get("status_log", [])[-1] if meta.get("status_log") else "(none)"),
                 )
             if r.get("ready"):
@@ -367,17 +435,21 @@ def fetch_activities(
         items = result.get("items") or []
         # 截取前 limit 条
         items = items[:limit]
+        is_end = bool(meta.get("is_end"))
         # 标记最后一条的 _cursor / _is_end (跟原 collector 框架兼容)
         if items:
-            items[-1]["_cursor"] = items[-1].get("id") or ""
-            items[-1]["_is_end"] = len(items) < limit  # 真"未完"判据: 原始数据超过 limit
+            last = items[-1]
+            last["_cursor"] = f"{last.get('id', '')}|{last.get('created_time', '')}"
+            last["_is_end"] = is_end
         logger.info(
-            "知乎用户动态抓取完成: 返回 %d / 累计 %d (per_type=%s)",
+            "知乎用户动态抓取完成: 返回 %d / 累计 %d (per_type=%s, is_end=%s, cursor_time=%s)",
             len(items),
             len(result.get("items") or []),
             json.dumps(meta.get("per_type", {}), ensure_ascii=False),
+            is_end,
+            cursor_time or "null",
         )
-        return items
+        return items, meta
     finally:
         if tab_opened:
             try:
