@@ -28,5 +28,8 @@ from .zhihu_article import ZhihuArticle
 from .zhihu_following import ZhihuFollowing
 # 导入 Twitter 推文模型
 from .tweet import Tweet
+# 导入微信公众号账户/文章模型
+from .wechat_account import WechatAccount
+from .wechat_article import WechatArticle
 # 导入基础模型
 from .base import *
