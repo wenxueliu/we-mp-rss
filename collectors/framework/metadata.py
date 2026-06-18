@@ -5,7 +5,7 @@ from typing import Optional
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from .enums import SyncType
+from .enums import SyncType, CollectorStatus
 from .base import SyncResult
 from core.models.collector_metadata import CollectorSyncMetadata
 
@@ -62,3 +62,32 @@ class CollectorMetadataRepo:
             .limit(limit)
             .all()
         )
+
+    def get_last_cursor(
+        self,
+        source: str,
+        sync_type: SyncType,
+    ) -> Optional[str]:
+        """获取指定 (source, sync_type) 最近一次成功完成的 cursor
+
+        用于断点续采：增量模式下，从上次停止位置继续翻页。
+
+        Returns:
+            最近一次非 RUNNING 记录的 last_cursor。
+            无记录 / 记录中无 cursor → 返回 None（表示从首页开始）
+        """
+        record = (
+            self.db.query(CollectorSyncMetadata)
+            .filter(
+                CollectorSyncMetadata.source == source,
+                CollectorSyncMetadata.sync_type == sync_type.value,
+                CollectorSyncMetadata.last_status
+                    != CollectorStatus.RUNNING.value,
+            )
+            .order_by(CollectorSyncMetadata.id.desc())
+            .first()
+        )
+        if record is None:
+            return None
+        cursor = (record.last_cursor or "").strip()
+        return cursor or None

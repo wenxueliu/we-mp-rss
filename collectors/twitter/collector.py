@@ -5,6 +5,11 @@
 
 采集的推文同时写入 tweets 表和 recommend_contents 表，
 使 Twitter 内容进入推荐系统。
+
+断点续采：
+    增量模式下从 collector_sync_metadata.last_cursor 续拉，
+    全量模式从空 cursor 拉。翻页由 collector 在此处控制，
+    adapter 只负责单页抓取。
 """
 
 import json
@@ -16,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 
 from collectors.framework.base import BaseCollector, SyncResult
 from collectors.framework.enums import SyncType, CollectorStatus
+from collectors.framework.metadata import CollectorMetadataRepo
 from core.models.tweet import Tweet
 from core.database import DB
 from core.recommend.models import RecommendSource, RecommendContent
@@ -63,85 +69,105 @@ class TwitterCollector(BaseCollector):
     def sync(self, sync_type: SyncType) -> SyncResult:
         """采集入口：单源 feed 采集流程
 
+        翻页由本方法控制。增量模式下，先从
+        collector_sync_metadata.last_cursor 续拉；
+        全量模式从首页开始。
+
         Args:
             sync_type: FULL（全量/每天/最多1000条）
                        或 INCREMENTAL（增量/每2h/最多50条）
 
         Returns:
-            SyncResult: 采集结果
+            SyncResult: 采集结果（含最终 cursor，由 poller 写入 metadata）
         """
         limit = 50 if sync_type == SyncType.INCREMENTAL else 1000
-        cursor = ""
-        total_fetched = 0
-        new_count = 0
-        last_status = CollectorStatus.SUCCESS
-        last_error: Optional[str] = None
         page_size = 20
 
+        # 增量模式：断点续采；全量模式：从头开始
         db = DB.get_session()
+        try:
+            if sync_type == SyncType.INCREMENTAL:
+                repo = CollectorMetadataRepo(db)
+                resume_cursor = repo.get_last_cursor(self.source, sync_type)
+                if resume_cursor:
+                    logger.info(
+                        "增量模式：从上次 cursor '%s...' 续拉",
+                        resume_cursor[:30],
+                    )
+                cursor = resume_cursor or ""
+            else:
+                cursor = ""
 
-        while total_fetched < limit:
-            page_limit = min(page_size, limit - total_fetched)
+            total_fetched = 0
+            new_count = 0
+            last_status = CollectorStatus.SUCCESS
+            last_error: Optional[str] = None
 
-            try:
-                tweets, result = self._adapter.fetch_timeline(
-                    limit=page_limit,
-                    cursor=cursor,
-                )
-            except Exception as e:
-                logger.error("Failed to fetch timeline: %s", e)
-                db.close()
-                return SyncResult(
-                    status=CollectorStatus.ERROR,
-                    items_fetched=new_count,
-                    error_message=str(e),
-                )
+            while total_fetched < limit:
+                page_limit = min(page_size, limit - total_fetched)
 
-            if result.status == CollectorStatus.ERROR:
-                db.close()
-                return SyncResult(
-                    status=CollectorStatus.ERROR,
-                    items_fetched=new_count,
-                    error_message=result.error_message,
-                )
-
-            if not tweets:
-                last_status = CollectorStatus.NO_MORE
-                break
-
-            # 逐条写入，应用层去重检查
-            for tweet_data in tweets:
-                saved, status, err_msg = self._save_tweet(db, tweet_data, sync_type)
-                if saved:
-                    new_count += 1
-                    self._save_to_recommend(db, tweet_data)
-                if err_msg:
-                    last_error = err_msg
-                if (status == CollectorStatus.DUPLICATE
-                        and sync_type == SyncType.INCREMENTAL):
-                    # 增量遇重复，停止采集
-                    db.close()
+                try:
+                    tweets, result = self._adapter.fetch_timeline_page(
+                        limit=page_limit,
+                        cursor=cursor,
+                    )
+                except Exception as e:
+                    logger.error("Failed to fetch timeline: %s", e)
                     return SyncResult(
-                        status=CollectorStatus.DUPLICATE,
+                        status=CollectorStatus.ERROR,
                         items_fetched=new_count,
                         cursor=cursor,
-                        error_message=last_error,
+                        error_message=str(e),
                     )
 
-            total_fetched += len(tweets)
-            cursor = result.cursor or ""
+                if result.status == CollectorStatus.ERROR:
+                    return SyncResult(
+                        status=CollectorStatus.ERROR,
+                        items_fetched=new_count,
+                        cursor=cursor,
+                        error_message=result.error_message,
+                    )
 
-            if not cursor:
-                last_status = CollectorStatus.NO_MORE
-                break
+                if not tweets:
+                    last_status = CollectorStatus.NO_MORE
+                    break
 
-        db.close()
-        return SyncResult(
-            status=last_status,
-            items_fetched=new_count,
-            cursor=cursor,
-            error_message=last_error,
-        )
+                # 逐条写入，应用层去重检查
+                # 增量遇重复 → 停止，但用 result.cursor 推进（避免死循环在同页）
+                for tweet_data in tweets:
+                    saved, status, err_msg = self._save_tweet(
+                        db, tweet_data, sync_type,
+                    )
+                    if saved:
+                        new_count += 1
+                        self._save_to_recommend(db, tweet_data)
+                    if err_msg:
+                        last_error = err_msg
+                    if (status == CollectorStatus.DUPLICATE
+                            and sync_type == SyncType.INCREMENTAL):
+                        # 用本页返回的新 cursor 推进（已写过的就别再拉了）
+                        return SyncResult(
+                            status=CollectorStatus.DUPLICATE,
+                            items_fetched=new_count,
+                            cursor=result.cursor or cursor,
+                            error_message=last_error,
+                        )
+
+                total_fetched += len(tweets)
+                cursor = result.cursor or ""
+
+                if not cursor:
+                    last_status = CollectorStatus.NO_MORE
+                    break
+
+            return SyncResult(
+                status=last_status,
+                items_fetched=new_count,
+                cursor=cursor,
+                error_message=last_error,
+            )
+        finally:
+            db.close()
 
     @staticmethod
     def _save_tweet(

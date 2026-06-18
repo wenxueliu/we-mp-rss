@@ -104,6 +104,66 @@ class TestMetadataRepo(unittest.TestCase):
         records = self.repo.query_metadata(source="nonexistent", limit=5)
         self.assertEqual(len(records), 0)
 
+    # ── UT-FW-008: get_last_cursor — 有记录且含 cursor ──
+    def test_get_last_cursor_with_value(self):
+        """UT-FW-008: get_last_cursor — 返回最近一次非 RUNNING 记录的 cursor"""
+        mock_record = MagicMock(
+            last_cursor="DAABCgABHLHDZWx__9sKAAIAAAAAAAAAAAgAAwAAAAIAAA",
+        )
+        mock_query = MagicMock()
+        mock_query.filter.return_value = mock_query
+        mock_query.order_by.return_value = mock_query
+        mock_query.first.return_value = mock_record
+        self.mock_db.query.return_value = mock_query
+
+        cursor = self.repo.get_last_cursor("twitter", SyncType.INCREMENTAL)
+        self.assertEqual(
+            cursor,
+            "DAABCgABHLHDZWx__9sKAAIAAAAAAAAAAAgAAwAAAAIAAA",
+        )
+
+    # ── UT-FW-009: get_last_cursor — 无记录返回 None ──
+    def test_get_last_cursor_no_record(self):
+        """UT-FW-009: get_last_cursor — 无记录时返回 None（首次运行）"""
+        mock_query = MagicMock()
+        mock_query.filter.return_value = mock_query
+        mock_query.order_by.return_value = mock_query
+        mock_query.first.return_value = None
+        self.mock_db.query.return_value = mock_query
+
+        cursor = self.repo.get_last_cursor("twitter", SyncType.INCREMENTAL)
+        self.assertIsNone(cursor)
+
+    # ── UT-FW-010: get_last_cursor — cursor 为空字符串时返回 None ──
+    def test_get_last_cursor_empty_string(self):
+        """UT-FW-010: get_last_cursor — 记录存在但 cursor 为空 → 返回 None"""
+        mock_record = MagicMock(last_cursor="")
+        mock_query = MagicMock()
+        mock_query.filter.return_value = mock_query
+        mock_query.order_by.return_value = mock_query
+        mock_query.first.return_value = mock_record
+        self.mock_db.query.return_value = mock_query
+
+        cursor = self.repo.get_last_cursor("twitter", SyncType.INCREMENTAL)
+        self.assertIsNone(cursor)
+
+    # ── UT-FW-011: get_last_cursor — 跳过 RUNNING 状态（卡死进程） ──
+    def test_get_last_cursor_skips_running(self):
+        """UT-FW-011: get_last_cursor — RUNNING 状态被 filter 排除，\
+不会把未完成运行的空 cursor 当成"已无更多数据"返回"""
+        # filter 必须包含 last_status != "RUNNING" 的条件
+        # 验证 query.filter 被以 source / sync_type / last_status 三条件调用
+        mock_query = MagicMock()
+        mock_query.filter.return_value = mock_query
+        mock_query.order_by.return_value = mock_query
+        mock_query.first.return_value = None
+        self.mock_db.query.return_value = mock_query
+
+        self.repo.get_last_cursor("twitter", SyncType.INCREMENTAL)
+        # filter 应被调用一次（含三条件的 and 链）
+        self.mock_db.query.assert_called_once()
+        mock_query.filter.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

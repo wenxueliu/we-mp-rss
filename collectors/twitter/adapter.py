@@ -1,4 +1,7 @@
-"""Twitter API 适配器 — 封装 scripts/twitter_get_timeline.py 的 subprocess 调用"""
+"""Twitter API 适配器 — 封装 scripts/twitter_get_timeline.py 的 subprocess 调用
+
+单页抓取：每次调用只拉一页（≤ limit 条），翻页由调用方（TwitterCollector）控制。
+"""
 
 import json
 import logging
@@ -16,6 +19,8 @@ class TwitterAdapter:
     """Twitter 适配器
 
     封装对 scripts/twitter_get_timeline.py 的 subprocess 调用。
+    每次调用只拉一页；多页 / 断点续采由 collector 负责。
+
     支持超时重试和错误转换。
     """
 
@@ -33,23 +38,24 @@ class TwitterAdapter:
         self._retry_delay = retry_delay
         self._timeout = timeout
 
-    def fetch_timeline(
+    def fetch_timeline_page(
         self,
         limit: int = 20,
         cursor: str = "",
     ) -> tuple[list[dict], SyncResult]:
-        """调用 twitter_get_timeline.py 获取推文列表
+        """单页抓取：调用 twitter_get_timeline.py 拉一页推文
 
-        支持 cursor 翻页。失败时按指数退避策略重试。
+        翻页由调用方控制：每次传入上一次的 cursor，得到新的一页 + 下一页 cursor。
+        失败时按指数退避策略重试。
 
         Args:
-            limit: 本次获取的推文数量上限
-            cursor: 翻页游标（空字符串表示第一页）
+            limit: 本页最多拉多少条
+            cursor: 上一页返回的 cursor（空字符串表示第一页）
 
         Returns:
             (tweets, SyncResult):
-            - tweets: 推文 dict 列表
-            - SyncResult: 采集状态，含翻页 cursor
+            - tweets: 推文 dict 列表（可能为空）
+            - SyncResult: 状态（SUCCESS / NO_MORE / ERROR）+ 下一页 cursor
         """
         cmd = [
             "python3",
@@ -58,6 +64,8 @@ class TwitterAdapter:
             "--format", "json",
             "--autocli-path", self._autocli_path,
         ]
+        if cursor:
+            cmd.extend(["--cursor", cursor])
 
         for attempt in range(1, self._max_retries + 1):
             try:
@@ -91,7 +99,7 @@ class TwitterAdapter:
                         error_message=f"Expected JSON array, got {type(tweets).__name__}",
                     )
 
-                # 提取最后一个 tweet 的 cursor 用于翻页
+                # 提取最后一个 tweet 的 cursor 作为下一页起点
                 last_cursor = tweets[-1].get("cursor", "") if tweets else ""
 
                 status = (
@@ -137,3 +145,12 @@ class TwitterAdapter:
             status=CollectorStatus.ERROR,
             error_message=f"Failed after {self._max_retries} attempts",
         )
+
+    # 兼容旧 API，内部委托到新方法
+    def fetch_timeline(
+        self,
+        limit: int = 20,
+        cursor: str = "",
+    ) -> tuple[list[dict], SyncResult]:
+        """DEPRECATED: 旧接口，保留以防其他调用方。内部委托 fetch_timeline_page。"""
+        return self.fetch_timeline_page(limit=limit, cursor=cursor)

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-Fetch X/Twitter home timeline via autocli with cursor-based pagination.
+Fetch a single page of X/Twitter home timeline via autocli.
 
-Supports for-you and following tabs. Handles pagination in Python by
-calling autocli multiple times with cursor values, which is more
-reliable than the adapter's built-in --all mode.
+单页抓取（不再内部翻页）。多页/断点续采由调用方（adapter）控制。
 
 Usage:
     ./get_timeline.py --limit 50
     ./get_timeline.py --type following --limit 100
     ./get_timeline.py --limit 30 --format json
     ./get_timeline.py --limit 200 --format csv -o timeline.csv
+    ./get_timeline.py --cursor DAABCgAB...  # 断点续传
+    ./get_timeline.py --all                  # 一次性拉到 timeline 末尾（手动调试）
 """
 
 import argparse
@@ -22,42 +22,49 @@ import sys
 import time
 
 
-# Number of tweets per autocli call. Twitter API max is ~100.
-PAGE_SIZE = 20
+# 单页最多拉多少条（autocli twitter timeline 单次返回上限 ~100）
+DEFAULT_LIMIT = 20
 
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Fetch X/Twitter home timeline with pagination")
+        description="Fetch a single page of X/Twitter home timeline")
     parser.add_argument("--type", default="for-you",
                         choices=["for-you", "following"],
                         help="Timeline type (default: for-you)")
-    parser.add_argument("--limit", type=int, default=20,
-                        help="Number of tweets to fetch (default: 20)")
+    parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT,
+                        help=f"Max tweets per autocli call (default: {DEFAULT_LIMIT})")
     parser.add_argument("--format", choices=["json", "table", "csv"],
                         default="json", help="Output format (default: json)")
     parser.add_argument("--output", "-o", type=str, default=None,
                         help="Save output to file")
     parser.add_argument("--autocli-path", default="autocli",
                         help="Path to autocli binary (default: autocli)")
-    parser.add_argument("--page-size", type=int, default=PAGE_SIZE,
-                        help=f"Tweets per page (default: {PAGE_SIZE})")
+    parser.add_argument("--cursor", type=str, default="",
+                        help="Pagination cursor (continuation token from previous page)")
+    parser.add_argument("--all", dest="fetch_all", action="store_true",
+                        help="Use autocli's built-in --all mode (auto-paginate to end, "
+                             "ignore --limit beyond first page). For manual debug only.")
     parser.add_argument("--retry-delay", type=int, default=10,
                         help="Seconds to wait between retries (default: 10)")
     parser.add_argument("--max-retries", type=int, default=3,
-                        help="Max retries per page (default: 3)")
+                        help="Max retries (default: 3)")
     return parser.parse_args()
 
 
-def call_autocli(autocli_path, timeline_type, limit, cursor="", timeout=120):
+def call_autocli(autocli_path, timeline_type, limit, cursor="",
+                 fetch_all_mode=False, timeout=120):
     """Run autocli once and return parsed JSON tweets."""
     cmd = [
         autocli_path,
         "twitter", "timeline",
         "--type", timeline_type,
-        "--limit", str(limit),
         "--format", "json",
     ]
+    if fetch_all_mode:
+        cmd.extend(["--all", "true"])
+    else:
+        cmd.extend(["--limit", str(limit)])
     if cursor:
         cmd.extend(["--cursor", cursor])
 
@@ -100,69 +107,21 @@ def call_autocli(autocli_path, timeline_type, limit, cursor="", timeout=120):
         return None
 
 
-def fetch_all(args):
-    """Fetch tweets with cursor-based pagination."""
-    all_tweets = []
-    cursor = ""
-    page = 0
-
-    while len(all_tweets) < args.limit:
-        remaining = args.limit - len(all_tweets)
-        page_size = min(args.page_size, remaining)
-        page += 1
-
-        print(f"  Page {page}: fetching up to {page_size} tweets...",
-              file=sys.stderr)
-
-        tweets = None
-        for attempt in range(1, args.max_retries + 1):
-            tweets = call_autocli(
-                args.autocli_path, args.type, page_size,
-                cursor=cursor, timeout=args.page_size * 6 + 30,
-            )
-            if tweets is not None:
-                break
-            if attempt < args.max_retries:
-                print(f"    Retry {attempt}/{args.max_retries} "
-                      f"in {args.retry_delay}s...", file=sys.stderr)
-                time.sleep(args.retry_delay)
-
-        if tweets is None:
-            print(f"  Failed to fetch page {page} after "
-                  f"{args.max_retries} attempts.", file=sys.stderr)
-            break
-
-        if not tweets:
-            print("  No tweets returned, ending pagination.",
-                  file=sys.stderr)
-            break
-
-        # Extract cursor from last tweet
-        last_cursor = tweets[-1].get("cursor", "") if tweets else ""
-        all_tweets.extend(tweets)
-
-        print(f"  Got {len(tweets)} tweets (total: {len(all_tweets)}).",
-              file=sys.stderr)
-
-        # Check if there are more pages
-        if not last_cursor:
-            print("  No cursor for next page, ending pagination.",
-                  file=sys.stderr)
-            break
-
-        # Check if we got fewer tweets than requested (end of timeline)
-        if len(tweets) < page_size:
-            print("  Page incomplete, assuming end of timeline.",
-                  file=sys.stderr)
-            break
-
-        cursor = last_cursor
-
-        # Brief pause between pages
-        if len(all_tweets) < args.limit:
-            time.sleep(1)
-
-    return all_tweets[:args.limit]
+def fetch_page(args):
+    """单次抓取一页（带重试）。返回 tweets list 或 None（彻底失败）"""
+    for attempt in range(1, args.max_retries + 1):
+        tweets = call_autocli(
+            args.autocli_path, args.type, args.limit,
+            cursor=args.cursor, fetch_all_mode=args.fetch_all,
+            timeout=args.limit * 6 + 30,
+        )
+        if tweets is not None:
+            return tweets
+        if attempt < args.max_retries:
+            print(f"  Retry {attempt}/{args.max_retries} "
+                  f"in {args.retry_delay}s...", file=sys.stderr)
+            time.sleep(args.retry_delay)
+    return None
 
 
 def format_table(tweets):
@@ -200,17 +159,34 @@ def format_csv(tweets):
 def main():
     args = parse_args()
 
-    print(f"Fetching {args.limit} tweets from "
-          f"'{args.type}' timeline (page size: {args.page_size})...",
-          file=sys.stderr)
+    if args.fetch_all:
+        print(f"Fetching ALL tweets from '{args.type}' timeline "
+              f"(autocli --all mode)...", file=sys.stderr)
+    else:
+        print(f"Fetching up to {args.limit} tweets from "
+              f"'{args.type}' timeline (cursor='{args.cursor[:20]}...'"
+              if args.cursor else
+              f"Fetching up to {args.limit} tweets from "
+              f"'{args.type}' timeline (first page)...",
+              file=sys.stderr)
 
-    tweets = fetch_all(args)
+    tweets = fetch_page(args)
 
     if not tweets:
         print("No tweets retrieved.", file=sys.stderr)
         sys.exit(1)
 
-    print(f"\nRetrieved {len(tweets)} tweets total.", file=sys.stderr)
+    if args.fetch_all:
+        print(f"\nRetrieved {len(tweets)} tweets (auto-paginated).",
+              file=sys.stderr)
+    else:
+        # Extract next-page cursor from last tweet for manual debugging
+        next_cursor = tweets[-1].get("cursor", "") if tweets else ""
+        print(f"\nRetrieved {len(tweets)} tweets. "
+              f"Next-page cursor: '{next_cursor[:30]}...'"
+              if next_cursor else
+              f"\nRetrieved {len(tweets)} tweets. (end of timeline)",
+              file=sys.stderr)
 
     if args.format == "json":
         output = json.dumps(tweets, ensure_ascii=False, indent=2)
