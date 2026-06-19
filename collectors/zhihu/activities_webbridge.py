@@ -366,7 +366,10 @@ def fetch_activities(
     if not user_token:
         raise ZhihuApiError("user_token 不能为空")
 
-    session = f"{WEBBRIDGE_SESSION}-{user_token}-{int(time.time())}"
+    # per-call session: user_token 区分不同被采用户, time_ns() 避免同 user
+    # 1 秒内重试(失败重跑 / 增量 + 全量相邻触发)session 碰撞导致 daemon
+    # tabId 互相覆盖、close_tab 关错 tab。纳秒精度同进程内单调递增。
+    session = f"{WEBBRIDGE_SESSION}-{user_token}-{time.time_ns()}"
     group_title = f"{WEBBRIDGE_GROUP_TITLE} ({user_token})"
 
     # max_pages_per_type=None → JS 用 Infinity 跑(直到 is_end / cursor 过滤停)

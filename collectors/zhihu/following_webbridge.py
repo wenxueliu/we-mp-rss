@@ -232,8 +232,10 @@ def fetch_followings(
     if not owner_token:
         raise ZhihuApiError("owner_token 不能为空")
 
-    # 用 owner_token 区分 session, 避免并发调用互相覆盖 window
-    session = f"{WEBBRIDGE_SESSION}-{owner_token}-{int(time.time())}"
+    # per-call session: owner_token 区分不同被采用户, time_ns() 避免同 owner
+    # 1 秒内重试(失败重跑 / 增量 + 全量相邻触发)session 碰撞导致 daemon
+    # tabId 互相覆盖、close_tab 关错 tab。纳秒精度同进程内单调递增。
+    session = f"{WEBBRIDGE_SESSION}-{owner_token}-{time.time_ns()}"
     group_title = f"{WEBBRIDGE_GROUP_TITLE} ({owner_token})"
 
     # 提前置 True：daemon 在 navigate 半成功（已开 tab 但返 success=false）时
