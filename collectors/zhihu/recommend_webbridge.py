@@ -57,8 +57,12 @@ class ZhihuPageError(WebBridgeError):
     """知乎页面加载或结构解析失败"""
 
 
-def _post(action: str, args: dict) -> dict:
+def _post(action: str, args: dict, session: str | None = None) -> dict:
     """POST /command 到 WebBridge daemon，返回 data 字段。
+
+    Args:
+        session: 可选, 覆盖默认 WEBBRIDGE_SESSION。推荐用每调用唯一 session
+                 (time_ns 或 uuid 后缀) 避免并发调用撞 session 互相覆盖 tab。
 
     Raises:
         WebBridgeUnavailable: daemon 不可达
@@ -67,7 +71,7 @@ def _post(action: str, args: dict) -> dict:
     payload = json.dumps({
         "action": action,
         "args": args,
-        "session": WEBBRIDGE_SESSION,
+        "session": session or WEBBRIDGE_SESSION,
     }).encode("utf-8")
     req = Request(
         WEBBRIDGE_ENDPOINT,
@@ -252,16 +256,22 @@ def fetch_recommend(
         WebBridgeError:       navigate / evaluate 返回 ok=false
         ZhihuPageError:       evaluate 返回值结构异常 / JSON 解析失败
     """
-    tab_opened = False
+    # per-call session: 原常量 WEBBRIDGE_SESSION 在并发调用时会撞, 推荐流的
+    # tab / __followeesAll 这种 window-level state 也会互相覆盖。time_ns 精度
+    # 足够, 不需要上 uuid。
+    session = f"{WEBBRIDGE_SESSION}-{time.time_ns()}"
+
+    # 提前置 True：daemon 在 navigate 半成功（已开 tab 但返 success=false）时
+    # 也走 finally 关 tab。close_tab 内部 try/except，daemon 不通也安全。
+    tab_opened = True
     try:
         nav = _post("navigate", {
             "url": "https://www.zhihu.com/",
             "newTab": True,
             "group_title": WEBBRIDGE_GROUP_TITLE,
-        })
+        }, session=session)
         if not nav.get("success"):
             raise ZhihuPageError(f"navigate 知乎首页失败: {nav}")
-        tab_opened = True
         logger.info(
             "知乎首页 tab 已打开: tabId=%s, url=%s",
             nav.get("tabId"), nav.get("url"),
@@ -270,7 +280,7 @@ def fetch_recommend(
         time.sleep(render_wait_s)
 
         js = RECOMMEND_JS.replace("__LIMIT__", str(int(limit)))
-        ev = _post("evaluate", {"code": js})
+        ev = _post("evaluate", {"code": js}, session=session)
         if ev.get("type") != "string":
             raise ZhihuPageError(f"evaluate 返回类型异常: {ev}")
 
@@ -295,6 +305,7 @@ def fetch_recommend(
         # 无论成败都关 tab，避免堆积。失败不影响主返回值。
         if tab_opened:
             try:
-                _post("close_tab", {})
+                _post("close_tab", {}, session=session)
             except Exception as e:
-                logger.warning("close_tab 失败: %s", e)
+                # 留 session 信息便于排查"哪个 tab 漏了"
+                logger.warning("close_tab 失败 (session=%s): %s", session, e)

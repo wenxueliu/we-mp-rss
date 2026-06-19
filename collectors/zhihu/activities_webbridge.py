@@ -372,7 +372,9 @@ def fetch_activities(
     # max_pages_per_type=None → JS 用 Infinity 跑(直到 is_end / cursor 过滤停)
     max_pages_js = "Infinity" if max_pages_per_type is None else str(max_pages_per_type)
 
-    tab_opened = False
+    # 提前置 True：daemon 在 navigate 半成功（已开 tab 但返 success=false）时
+    # 也走 finally 关 tab。close_tab 内部 try/except，daemon 不通也安全。
+    tab_opened = True
     try:
         nav = _post("navigate", {
             "url": "https://www.zhihu.com/",
@@ -381,7 +383,6 @@ def fetch_activities(
         }, session=session)
         if not nav.get("success"):
             raise WebBridgeError(f"navigate zhihu 失败: {nav}")
-        tab_opened = True
         logger.info("知乎用户动态 tab 已打开: tabId=%s, user=%s", nav.get("tabId"), user_token)
 
         time.sleep(3)
@@ -455,4 +456,5 @@ def fetch_activities(
             try:
                 _post("close_tab", {}, session=session)
             except Exception as e:
-                logger.warning("close_tab 失败: %s", e)
+                # 留 session 信息便于排查"哪个 tab 漏了"
+                logger.warning("close_tab 失败 (session=%s): %s", session, e)

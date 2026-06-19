@@ -236,7 +236,9 @@ def fetch_followings(
     session = f"{WEBBRIDGE_SESSION}-{owner_token}-{int(time.time())}"
     group_title = f"{WEBBRIDGE_GROUP_TITLE} ({owner_token})"
 
-    tab_opened = False
+    # 提前置 True：daemon 在 navigate 半成功（已开 tab 但返 success=false）时
+    # 也走 finally 关 tab。close_tab 内部 try/except，daemon 不通也安全。
+    tab_opened = True
     try:
         # 1. navigate 拿 cookie context
         nav = _post("navigate", {
@@ -246,7 +248,6 @@ def fetch_followings(
         }, session=session)
         if not nav.get("success"):
             raise WebBridgeError(f"navigate zhihu 失败: {nav}")
-        tab_opened = True
         logger.info(
             "知乎关注列表 tab 已打开: tabId=%s, owner=%s",
             nav.get("tabId"), owner_token,
@@ -304,4 +305,5 @@ def fetch_followings(
             try:
                 _post("close_tab", {}, session=session)
             except Exception as e:
-                logger.warning("close_tab 失败: %s", e)
+                # 留 session 信息便于排查"哪个 tab 漏了"
+                logger.warning("close_tab 失败 (session=%s): %s", session, e)
