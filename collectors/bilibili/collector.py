@@ -19,7 +19,9 @@ from core.database import DB
 logger = logging.getLogger(__name__)
 
 INCREMENTAL_LIMIT = 50
-FULL_LIMIT = 500
+# 全量无硬上限：之前 500 会截断大收藏夹（默认收藏夹 1078 条会丢 578 条）。
+# 10000 远大于合理收藏夹大小，又避免 None 引发 `len < None` 的 TypeError。
+FULL_LIMIT = 10000
 PAGE_SIZE = 20
 
 # B 站收藏夹中视频被删除/失效时，title 会被占位成下列值之一。
