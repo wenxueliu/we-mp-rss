@@ -10,19 +10,27 @@
     增量模式下从 collector_sync_metadata.last_cursor 续拉，
     全量模式从空 cursor 拉。翻页由 collector 在此处控制，
     adapter 只负责单页抓取。
+
+增量停止条件（时间窗口）：
+    For You 推荐流首页前 N 条 URL 必然命中历史全量同步的入库记录，
+    若仍以"URL 重复 → 停止"判定，增量会永远卡在首页第一行。
+    新策略：URL 重复仅跳过写入（不重写），停止判断改为"整页 timestamp
+    均 < 上次同步截止时间（cutoff）"。解析失败视为新内容，继续翻页。
 """
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 
 from collectors.framework.base import BaseCollector, SyncResult
 from collectors.framework.enums import SyncType, CollectorStatus
 from collectors.framework.metadata import CollectorMetadataRepo
 from core.models.tweet import Tweet
+from core.models.collector_metadata import CollectorSyncMetadata
 from core.database import DB
 from core.recommend.models import RecommendSource, RecommendContent
 from core.recommend.engine import RecommenderEngine, calculate_content_status
@@ -39,9 +47,11 @@ class TwitterCollector(BaseCollector):
 
     采集流程:
         1. 确定 limit（增量50 / 全量1000）
-        2. 循环调用 adapter.fetch_timeline() 获取推文
-        3. 逐条写入 tweets 表，URL 去重
-        4. 增量遇重复停止，全量遇重复跳过继续
+        2. 增量模式计算时间锚点 _compute_incremental_cutoff（UTC datetime）
+        3. 循环调用 adapter.fetch_timeline() 获取推文
+        4. 逐条写入 tweets 表，URL 重复仅跳过写入，不触发停止
+        5. 增量停止判断:整页 timestamp 均 < cutoff → NO_MORE（继续推进 cursor 避免死循环）
+           全量停止判断:沿用框架默认（翻到 cursor 为空或达到 limit 上限）
     """
 
     source = "twitter"
@@ -83,9 +93,10 @@ class TwitterCollector(BaseCollector):
         limit = 50 if sync_type == SyncType.INCREMENTAL else 1000
         page_size = 20
 
-        # 增量模式：断点续采；全量模式：从头开始
+        # 增量模式：断点续采 + 时间锚点；全量模式：从头开始
         db = DB.get_session()
         try:
+            cutoff: Optional[datetime] = None
             if sync_type == SyncType.INCREMENTAL:
                 repo = CollectorMetadataRepo(db)
                 resume_cursor = repo.get_last_cursor(self.source, sync_type)
@@ -95,6 +106,11 @@ class TwitterCollector(BaseCollector):
                         resume_cursor[:30],
                     )
                 cursor = resume_cursor or ""
+                cutoff = self._compute_incremental_cutoff(db)
+                logger.info(
+                    "增量模式：时间锚点 cutoff = %s (UTC)",
+                    cutoff.isoformat(),
+                )
             else:
                 cursor = ""
 
@@ -132,8 +148,11 @@ class TwitterCollector(BaseCollector):
                     last_status = CollectorStatus.NO_MORE
                     break
 
-                # 逐条写入，应用层去重检查
-                # 增量遇重复 → 停止，但用 result.cursor 推进（避免死循环在同页）
+                # 逐条写入。URL 重复仅跳过写入（不再触发停止）。
+                # For You 推荐流首页前 N 条 URL 必然命中历史全量同步的入库记录，
+                # 若遇重复即停，增量会永远卡在首页第一行。
+                # 新策略:停止判断只看时间窗口（整页 timestamp 均 < cutoff 才停）。
+                page_all_old = (sync_type == SyncType.INCREMENTAL)
                 for tweet_data in tweets:
                     saved, status, err_msg = self._save_tweet(
                         db, tweet_data, sync_type,
@@ -143,20 +162,26 @@ class TwitterCollector(BaseCollector):
                         self._save_to_recommend(db, tweet_data)
                     if err_msg:
                         last_error = err_msg
-                    if (status == CollectorStatus.DUPLICATE
-                            and sync_type == SyncType.INCREMENTAL):
-                        # 用本页返回的新 cursor 推进（已写过的就别再拉了）
-                        return SyncResult(
-                            status=CollectorStatus.DUPLICATE,
-                            items_fetched=new_count,
-                            cursor=result.cursor or cursor,
-                            error_message=last_error,
+
+                    # 时间窗口判断: 这条推文是否属于"上次同步之前"
+                    if page_all_old and cutoff is not None:
+                        parsed = _parse_twitter_timestamp(
+                            str(tweet_data.get("timestamp", "") or "")
                         )
+                        if parsed is None or parsed >= cutoff:
+                            # 新内容 / 时间戳无法解析 → 整页不算"全旧"
+                            page_all_old = False
 
                 total_fetched += len(tweets)
                 cursor = result.cursor or ""
 
                 if not cursor:
+                    last_status = CollectorStatus.NO_MORE
+                    break
+
+                # 增量模式 + 整页都旧 → 翻页已完成,触发 NO_MORE
+                # （cursor 已推进到下一页,下次同步不会原地踏步）
+                if sync_type == SyncType.INCREMENTAL and page_all_old:
                     last_status = CollectorStatus.NO_MORE
                     break
 
@@ -234,6 +259,47 @@ class TwitterCollector(BaseCollector):
             db.rollback()
             logger.error("DB write error for tweet %s: %s", tweet_id, e)
             return False, CollectorStatus.ERROR, str(e)
+
+    @staticmethod
+    def _compute_incremental_cutoff(db) -> datetime:
+        """计算增量模式的时间戳截止点 (UTC datetime)。
+
+        优先级:
+            1. 同 source/sync_type 最近一次 SUCCESS 同步的 started_at
+               （代表"上次同步启动时刻"，此后的推文视为"新"）
+            2. tweets 表 MAX(tweet_timestamp) 解析后的 datetime
+               （用于 metadata 缺失的早期阶段，例如首次全量同步后第一次增量）
+            3. epoch 0 （全新环境，保守放行所有内容，让 cursor 翻页自然终止）
+
+        Returns:
+            tz-aware datetime (UTC)
+        """
+        # 1. 最近一次 SUCCESS 的 started_at
+        last_success = (
+            db.query(CollectorSyncMetadata)
+            .filter(
+                CollectorSyncMetadata.source == "twitter",
+                CollectorSyncMetadata.sync_type == SyncType.INCREMENTAL.value,
+                CollectorSyncMetadata.last_status == CollectorStatus.SUCCESS.value,
+            )
+            .order_by(CollectorSyncMetadata.started_at.desc())
+            .first()
+        )
+        if last_success and last_success.started_at:
+            ts = last_success.started_at
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            return ts
+
+        # 2. tweets 表最新 timestamp (fallback,处理 metadata 缺失)
+        latest_str = db.query(func.max(Tweet.tweet_timestamp)).scalar()
+        if latest_str:
+            parsed = _parse_twitter_timestamp(latest_str)
+            if parsed is not None:
+                return parsed
+
+        # 3. 全空 → epoch (UTC)
+        return datetime.min.replace(tzinfo=timezone.utc)
 
     @staticmethod
     def _ensure_twitter_source(db) -> int:
@@ -372,3 +438,43 @@ class _TempContent:
         self.published_at = published_at
         self.tags = tags
         self.source_name = source_name
+
+
+# === Twitter timestamp 解析 ===
+#
+# 独立模块级函数而非静态方法,便于 dry-run 测试 import 复用。
+# 解析失败返回 None —— 调用方保守视为"新内容"继续翻页,
+# 避免 autocli 偶发格式变更导致断流。
+
+_TWITTER_TIMESTAMP_FORMATS = (
+    "%a %b %d %H:%M:%S %z %Y",    # e.g. "Sun Jun 21 18:29:25 +0000 2026"
+    "%Y-%m-%dT%H:%M:%S%z",         # ISO 8601 with tz
+    "%Y-%m-%dT%H:%M:%S",           # ISO 8601 without tz
+    "%a %b %d %H:%M:%S %Y",        # Twitter format (no tz, assume UTC)
+    "%Y-%m-%d %H:%M:%S",           # Common DB format
+)
+
+
+def _parse_twitter_timestamp(ts_str: str) -> Optional[datetime]:
+    """解析 Twitter 推文 timestamp 为 tz-aware UTC datetime。
+
+    支持格式按优先级逐个尝试,首个成功返回即结束。
+    全部失败 / 输入为空 → 返回 None (调用方视为"新内容")。
+
+    Args:
+        ts_str: 原始时间戳字符串 (可能为空或格式异常)
+
+    Returns:
+        tz-aware datetime (UTC) 或 None
+    """
+    if not ts_str:
+        return None
+    for fmt in _TWITTER_TIMESTAMP_FORMATS:
+        try:
+            dt = datetime.strptime(ts_str, fmt)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt
+        except ValueError:
+            continue
+    return None
