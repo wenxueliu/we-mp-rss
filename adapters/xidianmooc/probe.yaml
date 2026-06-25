@@ -1,0 +1,76 @@
+site: xidianmooc
+name: probe
+description: 探测西电 MOOC 课程页 DOM 结构 (章节状态、视频播放器)
+domain: mooc2-ans.xidian.edu.cn
+strategy: cookie
+browser: true
+
+args:
+  url:
+    type: str
+    default: "https://mooc2-ans.xidian.edu.cn/mooc2-ans/mycourse/stu?courseid=261553707&clazzid=143945434&cpi=449893178&enc=7e49ba179264b350a0e3041ff9a524f8&t=1781015384102&pageHeader=1&v=0&hideHead=0"
+    description: 课程 URL
+
+columns: [key, info]
+
+pipeline:
+  - navigate:
+      url: "${{ args.url }}"
+      settleMs: 5000
+  - wait:
+      selector: "body"
+      timeout: 15000
+  - evaluate: |
+      (async () => {
+        const out = {};
+        // 1) 标题
+        out.title = document.title;
+        out.h1 = Array.from(document.querySelectorAll('h1,h2,h3')).slice(0, 10).map(e => e.innerText.trim().substring(0, 100));
+        // 2) 找章节相关元素
+        const candidates = [
+          '[class*="chapter"]','[class*="Chapter"]',
+          '[class*="catalog"]','[class*="Catalog"]',
+          '[class*="unit"]','[class*="Unit"]',
+          '[class*="lesson"]','[class*="Lesson"]',
+          '[class*="section"]','[class*="Section"]',
+          '[class*="task"]','[class*="Task"]',
+          '[class*="point"]','[class*="Point"]'
+        ];
+        const found = {};
+        for (const sel of candidates) {
+          const els = document.querySelectorAll(sel);
+          if (els.length > 0) found[sel] = els.length;
+        }
+        out.candidate_counts = found;
+        // 3) 找带勾选图标/状态图的元素
+        const icons = document.querySelectorAll('[class*="icon"], [class*="Icon"], [class*="check"], [class*="Check"], [class*="status"], [class*="Status"], [class*="finish"], [class*="Finish"], [class*="complete"], [class*="Complete"]');
+        out.icon_count = icons.length;
+        // 4) 找 video 元素
+        out.videos = document.querySelectorAll('video').length;
+        out.iframes = document.querySelectorAll('iframe').length;
+        // 5) 列出所有顶层 a/div 的 class 频率
+        const classFreq = {};
+        document.querySelectorAll('div, a, li, span').forEach(el => {
+          if (el.className && typeof el.className === 'string') {
+            el.className.split(/\s+/).forEach(c => {
+              if (c.length > 2 && c.length < 60) classFreq[c] = (classFreq[c]||0) + 1;
+            });
+          }
+        });
+        out.top_classes = Object.entries(classFreq).sort((a,b)=>b[1]-a[1]).slice(0, 30);
+        // 6) 列出可能的章节行（带文字和子元素 class 的）
+        const chapterish = Array.from(document.querySelectorAll('div, a, li')).filter(el => {
+          const t = (el.innerText || '').trim();
+          return t.length > 0 && t.length < 200 && el.querySelector('[class*="icon"], [class*="status"], [class*="check"]');
+        }).slice(0, 20).map(el => ({
+          tag: el.tagName,
+          cls: (el.className||'').toString().substring(0, 200),
+          text: (el.innerText||'').trim().substring(0, 100),
+          html: el.outerHTML.substring(0, 400)
+        }));
+        out.chapterish = chapterish;
+        return [out];
+      })()
+  - map:
+      key: "${{ item | json }}"
+      info: "${{ item | json }}"

@@ -91,3 +91,29 @@ class CollectorMetadataRepo:
             return None
         cursor = (record.last_cursor or "").strip()
         return cursor or None
+
+    def get_last_sync_date(
+        self,
+        source: str,
+        sync_type: SyncType,
+    ) -> Optional[str]:
+        """获取指定 (source, sync_type) 最近一次成功完成的同步日期
+
+        实现说明：复用 last_cursor 字段存 YYYY-MM-DD 字符串，避免新增列。
+        B站 timeline 端点（favorite-items / user-videos）按日期降序返回，
+        增量模式下遇到 date <= last_sync_date 即视为"上次已采"并停止。
+
+        与 get_last_cursor 的差别：本方法只接受 YYYY-MM-DD 格式的 cursor
+        （用于按时间增量），其它值视为"未设置"返回 None。
+
+        Returns:
+            YYYY-MM-DD 字符串；无记录 / 字段为空 / 格式不符 → 返回 None
+        """
+        import re
+        cursor = self.get_last_cursor(source, sync_type)
+        if cursor is None:
+            return None
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", cursor):
+            return cursor
+        # 非日期格式 → 视为未设置（兼容旧数据 / 其它语义共用字段）
+        return None
