@@ -1,12 +1,16 @@
 services:
   we-mp-rss:
-    image: ghcr.io/rachelos/we-mp-rss:latest
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: we-mp-rss:latest
     container_name: we-mp-rss
     restart: unless-stopped
     env_file:
       - ./.env
     environment:
-      DB: sqlite:///app/data/db.db
+      # 注意：SQLite URL 中 3 斜杠=相对路径，4 斜杠=绝对路径
+      DB: sqlite:////app/data/db.db
     ports:
       - "25808:8001"
     volumes:

@@ -25,25 +25,6 @@ server:
 #需要注意数据库连接字符串的格式，如果是sqlite数据库，则使用sqlite:///路径的形式，如果是mysql数据库，
 #则使用mysql+pymysql://<username>:<password>@<host>/<database>?charset=<数据库编码>的形式
 db: ${DB:-sqlite:///data/db.db}
-#Redis 连接配置，用于缓存 Token 等数据，可选配置
-#格式: redis://[:password@]host:port/db 或 rediss://[:password@]host:port/db (SSL)
-#例如: redis://localhost:6379/0 或 redis://:password@redis.example.com:6379/1
-#留空则不使用 Redis
-redis:
-  url: ${REDIS_URL:-redis://:123456@127.0.0.1:6379/0}
-   #内置 Redis 服务端配置 (当使用 tools/redis_server.py 启动时)
-  server:
-    enabled: ${REDIS_SERVER_ENABLED:-True}
-    #监听地址
-    host: ${REDIS_SERVER_HOST:-0.0.0.0}
-    #监听端口
-    port: ${REDIS_SERVER_PORT:-6379}
-    #最大内存 (MB)
-    max_memory: ${REDIS_SERVER_MAX_MEMORY:-128}
-    #认证密码 (为空则不需要认证)
-    password: ${REDIS_SERVER_PASSWORD:-123456}
-    #是否启用持久化
-    persistence: ${REDIS_SERVER_PERSISTENCE:-true}
 #通知
 notice:
   #通知方式，可选dingding、wechat、feishu、custom

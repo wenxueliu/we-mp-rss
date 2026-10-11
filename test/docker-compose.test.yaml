@@ -13,6 +13,9 @@ services:
       DB: sqlite:////app/test/data/db_test.db
       DEBUG: "True"
       AUTO_RELOAD: "True"
+      # 禁用内置 Redis（队列状态仅在进程内共享，见 core/queue/queue.py）
+      REDIS_SERVER_ENABLED: "False"
+      REDIS_URL: ""
     ports:
       - "25809:8001"
     volumes:
