@@ -36,11 +36,12 @@ import time
 from urllib.request import Request, urlopen
 from urllib.error import URLError
 
+from collectors.zhihu._webbridge_tab import get_or_open_tab
+
 logger = logging.getLogger(__name__)
 
 WEBBRIDGE_ENDPOINT = "http://127.0.0.1:10086/command"
 WEBBRIDGE_SESSION = "shiji-zhihu-recommend"
-WEBBRIDGE_GROUP_TITLE = "Shiji - 知乎首页推荐"
 HTTP_TIMEOUT_S = 60
 RENDER_WAIT_S = 5  # 推荐流懒加载需要等 SSR + 客户端渲染完
 
@@ -235,11 +236,11 @@ def fetch_recommend(
 ) -> list[dict]:
     """通过 Kimi WebBridge 抓取知乎首页推荐流。
 
-    流程：
-      1. navigate https://www.zhihu.com/ (newTab=true，独立 session group)
+    流程:
+      1. 获取共享 sticky tab + refresh 页面 (需要新 DOM)
       2. sleep render_wait_s 等首页推荐流懒加载完成
       3. evaluate RECOMMEND_JS 抽取卡片
-      4. close_tab 清理（无论成败）
+      (标签页不关闭,留给下一轮 sync 复用)
 
     Args:
         limit:         最多返回多少条
@@ -256,56 +257,30 @@ def fetch_recommend(
         WebBridgeError:       navigate / evaluate 返回 ok=false
         ZhihuPageError:       evaluate 返回值结构异常 / JSON 解析失败
     """
-    # per-call session: 原常量 WEBBRIDGE_SESSION 在并发调用时会撞, 推荐流的
-    # tab / __followeesAll 这种 window-level state 也会互相覆盖。time_ns 精度
-    # 足够, 不需要上 uuid。
-    session = f"{WEBBRIDGE_SESSION}-{time.time_ns()}"
+    # 共享 sticky tab + refresh: recommend 需要最新的页面 DOM
+    session, _navigated = get_or_open_tab(need_fresh_page=True)
 
-    # 提前置 True：daemon 在 navigate 半成功（已开 tab 但返 success=false）时
-    # 也走 finally 关 tab。close_tab 内部 try/except，daemon 不通也安全。
-    tab_opened = True
+    time.sleep(render_wait_s)
+
+    js = RECOMMEND_JS.replace("__LIMIT__", str(int(limit)))
+    ev = _post("evaluate", {"code": js}, session=session)
+    if ev.get("type") != "string":
+        raise ZhihuPageError(f"evaluate 返回类型异常: {ev}")
+
+    raw_value = ev.get("value") or "[]"
     try:
-        nav = _post("navigate", {
-            "url": "https://www.zhihu.com/",
-            "newTab": True,
-            "group_title": WEBBRIDGE_GROUP_TITLE,
-        }, session=session)
-        if not nav.get("success"):
-            raise ZhihuPageError(f"navigate 知乎首页失败: {nav}")
-        logger.info(
-            "知乎首页 tab 已打开: tabId=%s, url=%s",
-            nav.get("tabId"), nav.get("url"),
+        items = json.loads(raw_value)
+    except json.JSONDecodeError as e:
+        raise ZhihuPageError(
+            f"evaluate value 不是合法 JSON: {raw_value[:200]!r}"
+        ) from e
+    if not isinstance(items, list):
+        raise ZhihuPageError(
+            f"evaluate value 不是 list: {type(items).__name__}"
         )
 
-        time.sleep(render_wait_s)
-
-        js = RECOMMEND_JS.replace("__LIMIT__", str(int(limit)))
-        ev = _post("evaluate", {"code": js}, session=session)
-        if ev.get("type") != "string":
-            raise ZhihuPageError(f"evaluate 返回类型异常: {ev}")
-
-        raw_value = ev.get("value") or "[]"
-        try:
-            items = json.loads(raw_value)
-        except json.JSONDecodeError as e:
-            raise ZhihuPageError(
-                f"evaluate value 不是合法 JSON: {raw_value[:200]!r}"
-            ) from e
-        if not isinstance(items, list):
-            raise ZhihuPageError(
-                f"evaluate value 不是 list: {type(items).__name__}"
-            )
-
-        logger.info(
-            "知乎首页推荐流抓取: %d 条 (limit=%d)",
-            len(items), limit,
-        )
-        return items
-    finally:
-        # 无论成败都关 tab，避免堆积。失败不影响主返回值。
-        if tab_opened:
-            try:
-                _post("close_tab", {}, session=session)
-            except Exception as e:
-                # 留 session 信息便于排查"哪个 tab 漏了"
-                logger.warning("close_tab 失败 (session=%s): %s", session, e)
+    logger.info(
+        "知乎首页推荐流抓取: %d 条 (limit=%d)",
+        len(items), limit,
+    )
+    return items

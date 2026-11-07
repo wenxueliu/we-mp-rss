@@ -151,7 +151,7 @@ def main():
     cursor = conn.cursor()
 
     # 确保推荐源存在
-    source_id = ensure_source(cursor, "Bilibili Dynamics", "opencli", "bilibili:dynamics")
+    source_id = ensure_source(cursor, "Bilibili Dynamics", "bilibili", "bilibili:dynamics")
     conn.commit()
 
     # ── Step 3: 遍历用户获取动态 ──
@@ -209,7 +209,7 @@ def main():
                                'pending', ?, ?)""",
                 (
                     source_id,
-                    "opencli",
+                    "bilibili",
                     "Bilibili",
                     title,
                     url,

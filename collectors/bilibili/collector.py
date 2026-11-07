@@ -4,7 +4,8 @@
 - BilibiliFavoriteCollector: 收藏夹内容采集
 - BilibiliDynamicCollector: 关注人最新投稿采集
 
-两者都通过 autocli 拉取数据，依赖 Chrome 浏览器 + autocli 扩展（复用登录态）。
+两者都通过 Kimi WebBridge + 浏览器内 fetch 拉取数据 (替换原 autocli),
+依赖 Chrome 浏览器 + Kimi WebBridge daemon + SESSDATA 登录态 cookie。
 """
 import json
 import logging
@@ -15,9 +16,21 @@ from typing import Optional
 from sqlalchemy.exc import IntegrityError
 
 from collectors.framework.base import BaseCollector, SyncResult
-from collectors.framework.autocli import run_autocli
 from collectors.framework.enums import SyncType, CollectorStatus
 from collectors.framework.metadata import CollectorMetadataRepo
+from collectors.bilibili.following_webbridge import (
+    fetch_followings as _wb_fetch_followings,
+    WebBridgeError as _WBErr,
+    WebBridgeUnavailable as _WBUnavailable,
+    BilibiliApiError as _WBApiErr,
+)
+from collectors.bilibili.bilibili_favorite_webbridge import (
+    fetch_folders as _wb_fetch_folders,
+    fetch_folder_items as _wb_fetch_folder_items,
+)
+from collectors.bilibili.bilibili_dynamic_webbridge import (
+    fetch_user_videos as _wb_fetch_user_videos,
+)
 from core.recommend.models import RecommendContent, RecommendSource
 from core.database import DB
 
@@ -56,35 +69,31 @@ class BilibiliFavoriteCollector(BaseCollector):
     def fetch_followings(self, uid: Optional[str] = None, page: int = 1, limit: int = 50) -> list[dict]:
         """返回当前用户(或指定用户)关注的 B 站 UP 主列表
 
+        通过 Kimi WebBridge + 浏览器内 fetch /x/relation/followings 拿数据。
+        注: 该函数对单页调用, 实际翻页由调用方 (BilibiliDynamicCollector._fetch_all_followings)
+        循环调用实现, webbridge 内部不再翻页。
+
         Args:
             uid: 目标用户 mid，None 或空时自动从登录态推断当前登录用户
-            page: 页码（从 1 开始）
+            page: 页码（从 1 开始）— 实际 webbridge 拿全量 (uid-aware), page 参数忽略
             limit: 每页数量（最大 50）
 
         Returns:
-            list[dict]: 关注用户列表，每项含 {user_id, name, sign, mid, ...}
+            list[dict]: 关注用户列表，每项含 {user_id, mid, name, sign, fans, following}
             关注列表为空或鉴权失败时返回空列表，错误日志见 logger。
         """
-        args = ["bilibili", "following", "-f", "json", "--limit", str(limit), "--page", str(page)]
-        if uid:
-            # positional 形参 uid 必须放在 -f 等 option 之前（autocli CLI 解析规则）
-            args = ["bilibili", "following", uid, "-f", "json", "--limit", str(limit), "--page", str(page)]
-        data = self._run_autocli(args)
-        if not isinstance(data, list):
-            logger.warning("fetch_followings returned non-list: %s", type(data))
+        del page  # webbridge 内部一次拿全量, page 参数不适用
+        try:
+            return _wb_fetch_followings(uid=uid, limit=limit)
+        except _WBUnavailable as e:
+            logger.error("WebBridge daemon 不可达: %s", e)
             return []
-        return [
-            {
-                "user_id": str(item.get("mid", "")),
-                "mid": item.get("mid"),
-                "name": item.get("name", ""),
-                "sign": item.get("sign", ""),
-                "fans": item.get("fans", 0),
-                "following": item.get("following", 0),
-            }
-            for item in data
-            if item.get("mid") is not None
-        ]
+        except _WBApiErr as e:
+            logger.error("followings API 错误: %s", e)
+            return []
+        except _WBErr as e:
+            logger.error("WebBridge 错误: %s", e)
+            return []
 
     def fetch_articles(
         self,
@@ -100,68 +109,23 @@ class BilibiliFavoriteCollector(BaseCollector):
         """
         return [], SyncResult(status=CollectorStatus.NO_MORE)
 
-    def _run_autocli(self, args: list[str]) -> list[dict]:
-        """执行 autocli 命令并解析 JSON 输出
-
-        autocli 的 JSON 输出可能是单行或格式化的多行 JSON。
-        必须解析整个 stdout，不能只取第一个 [/{ 开头的行（否则遇到
-        `[` 单字符成行的情况会 json.loads 失败）。
-
-        瞬时 flake（`Tab no longer exists` / `Failed to fetch`）由
-        `collectors.framework.autocli.run_autocli` 指数退避重试兜底。
-        """
-        try:
-            returncode, stdout, stderr = run_autocli(args, timeout=120)
-            if returncode != 0:
-                logger.error("autocli failed: %s", stderr)
-                return []
-            payload = stdout.strip()
-            if not payload:
-                return []
-            parsed = json.loads(payload)
-            # 兼容 autocli 包一层 {"data": [...]} 的情况
-            if isinstance(parsed, dict) and "data" in parsed and isinstance(parsed["data"], list):
-                return parsed["data"]
-            if isinstance(parsed, list):
-                return parsed
-            logger.warning("autocli returned non-list JSON: %s", type(parsed))
-            return []
-        except json.JSONDecodeError as e:
-            logger.error(
-                "autocli stdout not valid JSON: %s | head=%r",
-                e, payload[:200] if payload else "",
-            )
-            return []
-        except Exception as e:
-            logger.error("Failed to run %s: %s", args, e)
-            return []
-
     def fetch_folders(self) -> list[dict]:
         """获取当前用户的所有收藏夹列表
 
-        Note: 适配器为 B站官方 API 版（B站 /x/v3/fav/folder/created/list-all），
-        单次调用返回全部收藏夹（无翻页），只需传 -f json 即可，--limit 仅作为
-        客户端裁剪上限。
+        通过 Kimi WebBridge + 浏览器内 fetch /x/v3/fav/folder/created/list-all
+        单次拿全量收藏夹 (B站 API 单次返全)。
         """
-        data = self._run_autocli([
-            "bilibili", "favorite-folders",
-            "-f", "json",
-            "--limit", "1000",
-        ])
-        if not isinstance(data, list):
-            logger.warning("fetch_folders returned non-list: %s", type(data))
+        try:
+            return _wb_fetch_folders()
+        except _WBUnavailable as e:
+            logger.error("WebBridge daemon 不可达: %s", e)
             return []
-        return [
-            {
-                "id": item.get("id") or item.get("media_id"),
-                "title": item.get("title", ""),
-                "media_id": item.get("media_id"),
-                "count": item.get("count", 0),
-                "created_at": item.get("created_at", ""),
-            }
-            for item in data
-            if item.get("id") or item.get("media_id")
-        ]
+        except _WBApiErr as e:
+            logger.error("folders API 错误: %s", e)
+            return []
+        except _WBErr as e:
+            logger.error("WebBridge 错误: %s", e)
+            return []
 
     def fetch_folder_items(
         self,
@@ -169,46 +133,43 @@ class BilibiliFavoriteCollector(BaseCollector):
         cursor: Optional[str] = None,
         limit: int = 20,
     ) -> tuple[list[dict], SyncResult]:
-        """获取指定收藏夹内的所有内容（支持分页）"""
-        args = [
-            "bilibili", "favorite-items", str(folder_id),
-            "-f", "json",
-            "--limit", str(limit),
-        ]
-        if cursor:
-            args.extend(["--offset", str(cursor)])
-        data = self._run_autocli(args)
-        if not isinstance(data, list):
-            return [], SyncResult(
-                status=CollectorStatus.ERROR,
-                error_message="autocli 调用失败"
+        """获取指定收藏夹内的内容（单页, 翻页由调用方循环）
+
+        通过 Kimi WebBridge + 浏览器内 fetch /x/v3/fav/resource/list 拿数据。
+        cursor 是 pn (1-based 页码), webbridge 直接透传给 B站 API。
+
+        Returns:
+            (items, SyncResult):
+              items: 本页 items (字段同原 autocli 输出)
+              SyncResult.cursor: 下一页 pn (str) 或 None (已到末尾)
+        """
+        try:
+            page_items, page_meta = _wb_fetch_folder_items(
+                folder_id, cursor=cursor, limit=limit,
             )
-        if len(data) == 0:
+        except _WBUnavailable as e:
+            logger.error("WebBridge daemon 不可达: %s", e)
+            return [], SyncResult(status=CollectorStatus.ERROR, error_message=str(e))
+        except _WBApiErr as e:
+            logger.error("folder items API 错误: %s", e)
+            return [], SyncResult(status=CollectorStatus.ERROR, error_message=str(e))
+        except _WBErr as e:
+            logger.error("WebBridge 错误: %s", e)
+            return [], SyncResult(status=CollectorStatus.ERROR, error_message=str(e))
+
+        if not page_items:
             return [], SyncResult(status=CollectorStatus.NO_MORE)
 
-        items = []
-        for item in data:
-            items.append({
-                "id": item.get("id", ""),
-                "type": item.get("type", "video"),
-                "title": item.get("title", ""),
-                "url": item.get("url", ""),
-                "cover": item.get("cover", ""),
-                "author": item.get("author", ""),
-                "created_at": item.get("created_at", ""),
-            })
+        # webbridge meta.cursor 是下一页 pn (str) 或 None
+        next_cursor = page_meta.get("cursor")
+        is_end = page_meta.get("is_end", next_cursor is None)
 
-        last_item = data[-1]
-        next_cursor = last_item.get("_cursor")
-        is_end = last_item.get("_is_end", True)
-
-        if is_end:
-            return items, SyncResult(status=CollectorStatus.NO_MORE)
-        else:
-            return items, SyncResult(
-                status=CollectorStatus.SUCCESS,
-                cursor=next_cursor,
-            )
+        if is_end or not next_cursor:
+            return page_items, SyncResult(status=CollectorStatus.NO_MORE)
+        return page_items, SyncResult(
+            status=CollectorStatus.SUCCESS,
+            cursor=next_cursor,
+        )
 
     def sync(self, sync_type: SyncType) -> SyncResult:
         """采集入口：遍历收藏夹 → 逐收藏夹采集内容
@@ -459,8 +420,9 @@ class BilibiliDynamicCollector(BaseCollector):
     source="bilibili_dynamic" 与 favorite collector 的 "bilibili" 区分，
     避免 metadata.last_cursor 互相覆盖（一个存 cursor，一个存日期）。
 
-    端点: `autocli bilibili user-videos <mid>` — 仅有该端点可按 mid 拉内容，
-    且带 `date` 字段 (YYYY-MM-DD) 支撑按时间增量。
+    端点: B站官方 `/x/space/arc/search?mid=<mid>` (老端点, 无 wbi 签名),
+    通过 Kimi WebBridge + 浏览器内 fetch 调用,
+    返回 date 字段 (YYYY-MM-DD) 支撑按时间增量。
     """
 
     source = "bilibili_dynamic"
@@ -474,27 +436,21 @@ class BilibiliDynamicCollector(BaseCollector):
         """返回当前用户(或指定用户)关注的 B 站 UP 主列表
 
         与 BilibiliFavoriteCollector.fetch_followings 行为一致：
-        复用同一 autocli 端点，字段映射相同。
+        复用同一 webbridge 实现，字段映射相同。
+        webbridge 内部一次拿全量 (uid-aware), page 参数忽略。
         """
-        args = ["bilibili", "following", "-f", "json", "--limit", str(limit), "--page", str(page)]
-        if uid:
-            args = ["bilibili", "following", uid, "-f", "json", "--limit", str(limit), "--page", str(page)]
-        data = self._run_autocli(args)
-        if not isinstance(data, list):
-            logger.warning("fetch_followings returned non-list: %s", type(data))
+        del page
+        try:
+            return _wb_fetch_followings(uid=uid, limit=limit)
+        except _WBUnavailable as e:
+            logger.error("WebBridge daemon 不可达: %s", e)
             return []
-        return [
-            {
-                "user_id": str(item.get("mid", "")),
-                "mid": item.get("mid"),
-                "name": item.get("name", ""),
-                "sign": item.get("sign", ""),
-                "fans": item.get("fans", 0),
-                "following": item.get("following", 0),
-            }
-            for item in data
-            if item.get("mid") is not None
-        ]
+        except _WBApiErr as e:
+            logger.error("followings API 错误: %s", e)
+            return []
+        except _WBErr as e:
+            logger.error("WebBridge 错误: %s", e)
+            return []
 
     def fetch_articles(
         self,
@@ -509,37 +465,6 @@ class BilibiliDynamicCollector(BaseCollector):
         """
         return [], SyncResult(status=CollectorStatus.NO_MORE)
 
-    def _run_autocli(self, args: list[str]) -> list[dict]:
-        """执行 autocli 命令并解析 JSON 输出
-
-        与 BilibiliFavoriteCollector._run_autocli 完全一致，复制而非继承
-        以保持两个 collector 独立（未来可能分化）。
-        """
-        try:
-            returncode, stdout, stderr = run_autocli(args, timeout=120)
-            if returncode != 0:
-                logger.error("autocli failed: %s", stderr)
-                return []
-            payload = stdout.strip()
-            if not payload:
-                return []
-            parsed = json.loads(payload)
-            if isinstance(parsed, dict) and "data" in parsed and isinstance(parsed["data"], list):
-                return parsed["data"]
-            if isinstance(parsed, list):
-                return parsed
-            logger.warning("autocli returned non-list JSON: %s", type(parsed))
-            return []
-        except json.JSONDecodeError as e:
-            logger.error(
-                "autocli stdout not valid JSON: %s | head=%r",
-                e, payload[:200] if payload else "",
-            )
-            return []
-        except Exception as e:
-            logger.error("Failed to run %s: %s", args, e)
-            return []
-
     def fetch_user_videos(
         self,
         mid: str,
@@ -548,54 +473,36 @@ class BilibiliDynamicCollector(BaseCollector):
     ) -> list[dict]:
         """获取单个 UP 主的投稿视频 (单页)
 
-        端点: `autocli bilibili user-videos <mid> -f json --limit N --page P`
-        返回: [{date, likes, plays, rank, title, url}, ...] (date=YYYY-MM-DD)
+        通过 Kimi WebBridge + 浏览器内 fetch /x/space/arc/search 拿数据。
+        返回: [{date, likes, plays, title, url}, ...] (date=YYYY-MM-DD)
         """
-        args = [
-            "bilibili", "user-videos", str(mid),
-            "-f", "json",
-            "--limit", str(limit),
-            "--page", str(page),
-            "--order", "pubdate",
-        ]
-        data = self._run_autocli(args)
-        if not isinstance(data, list):
-            logger.warning("fetch_user_videos mid=%s returned non-list: %s", mid, type(data))
+        try:
+            return _wb_fetch_user_videos(mid=mid, page=page, limit=limit)
+        except _WBUnavailable as e:
+            logger.error("WebBridge daemon 不可达 mid=%s: %s", mid, e)
             return []
-        return [
-            {
-                "date": item.get("date", ""),
-                "likes": item.get("likes", 0),
-                "plays": item.get("plays", 0),
-                "title": item.get("title", ""),
-                "url": item.get("url", ""),
-            }
-            for item in data
-            if item.get("url")
-        ]
+        except _WBApiErr as e:
+            logger.error("user-videos API 错误 mid=%s: %s", mid, e)
+            return []
+        except _WBErr as e:
+            logger.error("WebBridge 错误 mid=%s: %s", mid, e)
+            return []
 
     def _fetch_all_followings(self) -> list[dict]:
-        """翻页拉全量关注人
+        """拉全量关注人 (webbridge 内部一次翻页拿全)
 
         每次采集都全量重拉 (用户选择 2a: 不缓存)，原因：
         - 关注人列表变化频率低，但 dedup 简单
         - 避免缓存与登录态不一致
-        - 关注人规模通常 < 500，全量翻页代价可接受
+        - 关注人规模通常 < 500
+
+        注意: 不在 collector 翻页 — webbridge (following_webbridge.py) 内部
+        已用 `pn` 翻页拿全量 (DEFAULT_MAX_PAGES=200 兜底)。若 collector 再
+        按 `page` 翻页会死循环 (webbridge 忽略 page 每次返全量, len(page_data)
+        永远 >= FOLLOWING_PAGE_SIZE)。这是 B站 dynamic collector 改造时的
+        已知坑 — 与 zhihu 的 webbridge "collector 不翻页" 设计对齐。
         """
-        all_followings: list[dict] = []
-        page = 1
-        while True:
-            page_data = self.fetch_followings(page=page, limit=FOLLOWING_PAGE_SIZE)
-            if not page_data:
-                break
-            all_followings.extend(page_data)
-            # 短页说明已到末尾
-            if len(page_data) < FOLLOWING_PAGE_SIZE:
-                break
-            page += 1
-            # 翻页间轻量 sleep
-            time.sleep(INTER_PAGE_SLEEP_SEC)
-        return all_followings
+        return self.fetch_followings()
 
     def _fetch_user_videos_for_mid(
         self,

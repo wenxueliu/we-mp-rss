@@ -45,11 +45,15 @@ from typing import Optional
 from urllib.request import Request, urlopen
 from urllib.error import URLError
 
+from collectors.zhihu._webbridge_tab import (
+    get_or_open_tab,
+    cleanup_window_state,
+)
+
 logger = logging.getLogger(__name__)
 
 WEBBRIDGE_ENDPOINT = "http://127.0.0.1:10086/command"
 WEBBRIDGE_SESSION = "shiji-zhihu-activities"
-WEBBRIDGE_GROUP_TITLE = "Shiji - 知乎用户动态"
 HTTP_TIMEOUT_S = 60
 
 # 知乎 3 个动态 API 都限 20 条/页
@@ -333,11 +337,12 @@ def fetch_activities(
     """通过 Kimi WebBridge 抓取知乎用户动态 (answers + articles + pins 合并)。
 
     流程:
-      1. navigate https://www.zhihu.com/ (newTab=true, 拿登录态 cookie context)
-      2. 启动 JS 异步 fetch 3 个 API, 合并按时间倒序, 写到 window.__activitiesAll
+      1. 获取共享 sticky tab (首次 navigate,后续复用 cookie context)
+      2. 清理上一轮 window 全局变量
+      3. 启动 JS 异步 fetch 3 个 API, 合并按时间倒序, 写到 window.__activitiesAll
          - cursor_time 非空时,过滤掉 created_time >= cursor_time 的 (只看更老)
-      3. 轮询 window, 1s 一次
-      4. close_tab 清理 (无论成败)
+      4. 轮询 window, 1s 一次
+      (标签页不关闭,留给后续 recommend 复用)
 
     Args:
         user_token:         知乎 url_token (被采集的用户, 不是 owner)
@@ -366,98 +371,79 @@ def fetch_activities(
     if not user_token:
         raise ZhihuApiError("user_token 不能为空")
 
-    # per-call session: user_token 区分不同被采用户, time_ns() 避免同 user
-    # 1 秒内重试(失败重跑 / 增量 + 全量相邻触发)session 碰撞导致 daemon
-    # tabId 互相覆盖、close_tab 关错 tab。纳秒精度同进程内单调递增。
-    session = f"{WEBBRIDGE_SESSION}-{user_token}-{time.time_ns()}"
-    group_title = f"{WEBBRIDGE_GROUP_TITLE} ({user_token})"
-
     # max_pages_per_type=None → JS 用 Infinity 跑(直到 is_end / cursor 过滤停)
     max_pages_js = "Infinity" if max_pages_per_type is None else str(max_pages_per_type)
 
-    # 提前置 True：daemon 在 navigate 半成功（已开 tab 但返 success=false）时
-    # 也走 finally 关 tab。close_tab 内部 try/except，daemon 不通也安全。
-    tab_opened = True
-    try:
-        nav = _post("navigate", {
-            "url": "https://www.zhihu.com/",
-            "newTab": True,
-            "group_title": group_title,
-        }, session=session)
-        if not nav.get("success"):
-            raise WebBridgeError(f"navigate zhihu 失败: {nav}")
-        logger.info("知乎用户动态 tab 已打开: tabId=%s, user=%s", nav.get("tabId"), user_token)
-
+    # 共享 sticky tab: 首次打开,后续复用 (只需 cookie context,页面内容无关)
+    session, navigated = get_or_open_tab(need_fresh_page=False)
+    if navigated:
+        # 首次打开等 cookie context 稳定
         time.sleep(3)
 
-        start_js = (START_FETCH_JS_TMPL
-                    .replace("__USER__", json.dumps(user_token))
-                    .replace("__PAGE_SIZE__", str(PAGE_SIZE))
-                    .replace("__MAX_PAGES__", max_pages_js)
-                    .replace("__CURSOR_TIME__", json.dumps(cursor_time or ""))
-                    # include 是 JSONPath 字符串, 需保留外层双引号作为合法 JS string literal
-                    # (不能 [1:-1] 去引号, 否则 JS 解析器扫到 data[*] 的 * 报 SyntaxError)
-                    .replace("__INCLUDE_ANSWERS__", json.dumps(INCLUDE_ANSWERS))
-                    .replace("__INCLUDE_ARTICLES__", json.dumps(INCLUDE_ARTICLES))
-                    .replace("__INCLUDE_PINS__", json.dumps(INCLUDE_PINS)))
-        ev = _post("evaluate", {"code": start_js}, session=session)
+    # 清理上一轮的 window 全局变量,避免 already-running 误判
+    cleanup_window_state()
+
+    start_js = (START_FETCH_JS_TMPL
+                .replace("__USER__", json.dumps(user_token))
+                .replace("__PAGE_SIZE__", str(PAGE_SIZE))
+                .replace("__MAX_PAGES__", max_pages_js)
+                .replace("__CURSOR_TIME__", json.dumps(cursor_time or ""))
+                # include 是 JSONPath 字符串, 需保留外层双引号作为合法 JS string literal
+                # (不能 [1:-1] 去引号, 否则 JS 解析器扫到 data[*] 的 * 报 SyntaxError)
+                .replace("__INCLUDE_ANSWERS__", json.dumps(INCLUDE_ANSWERS))
+                .replace("__INCLUDE_ARTICLES__", json.dumps(INCLUDE_ARTICLES))
+                .replace("__INCLUDE_PINS__", json.dumps(INCLUDE_PINS)))
+    ev = _post("evaluate", {"code": start_js}, session=session)
+    if ev.get("type") != "string":
+        raise WebBridgeError(f"start evaluate 类型异常: {ev}")
+    logger.info("activities fetch 启动: %s (cursor_time=%s, max_pages=%s, user=%s)",
+                ev.get("value"), cursor_time or "null", max_pages_js, user_token)
+
+    result = None
+    meta = {}
+    for i in range(poll_max_s):
+        time.sleep(1)
+        ev = _post("evaluate", {"code": POLL_JS}, session=session)
         if ev.get("type") != "string":
-            raise WebBridgeError(f"start evaluate 类型异常: {ev}")
-        logger.info("activities fetch 启动: %s (cursor_time=%s, max_pages=%s)",
-                    ev.get("value"), cursor_time or "null", max_pages_js)
-
-        result = None
-        meta = {}
-        for i in range(poll_max_s):
-            time.sleep(1)
-            ev = _post("evaluate", {"code": POLL_JS}, session=session)
-            if ev.get("type") != "string":
-                continue
-            r = json.loads(ev["value"])
-            if r.get("error"):
-                raise ZhihuApiError(
-                    f"activities API 错误: {r['error']} (meta={json.dumps(r.get('meta', {}), ensure_ascii=False)})"
-                )
-            meta = r.get("meta", {})
-            if i % 3 == 0:
-                logger.info(
-                    "activities 轮询 [%ds] per_type=%s pages=%s is_end=%s | last log: %s",
-                    i + 1,
-                    json.dumps(meta.get("per_type", {}), ensure_ascii=False),
-                    meta.get("pages", "?"),
-                    meta.get("is_end", "?"),
-                    (meta.get("status_log", [])[-1] if meta.get("status_log") else "(none)"),
-                )
-            if r.get("ready"):
-                result = r
-                break
-        if result is None:
+            continue
+        r = json.loads(ev["value"])
+        if r.get("error"):
             raise ZhihuApiError(
-                f"{poll_max_s}s 内未拿到结果, meta={json.dumps(meta, ensure_ascii=False)}"
+                f"activities API 错误: {r['error']} (meta={json.dumps(r.get('meta', {}), ensure_ascii=False)})"
             )
-
-        items = result.get("items") or []
-        # 截取前 limit 条
-        items = items[:limit]
-        is_end = bool(meta.get("is_end"))
-        # 标记最后一条的 _cursor / _is_end (跟原 collector 框架兼容)
-        if items:
-            last = items[-1]
-            last["_cursor"] = f"{last.get('id', '')}|{last.get('created_time', '')}"
-            last["_is_end"] = is_end
-        logger.info(
-            "知乎用户动态抓取完成: 返回 %d / 累计 %d (per_type=%s, is_end=%s, cursor_time=%s)",
-            len(items),
-            len(result.get("items") or []),
-            json.dumps(meta.get("per_type", {}), ensure_ascii=False),
-            is_end,
-            cursor_time or "null",
+        meta = r.get("meta", {})
+        if i % 3 == 0:
+            logger.info(
+                "activities 轮询 [%ds] per_type=%s pages=%s is_end=%s | last log: %s",
+                i + 1,
+                json.dumps(meta.get("per_type", {}), ensure_ascii=False),
+                meta.get("pages", "?"),
+                meta.get("is_end", "?"),
+                (meta.get("status_log", [])[-1] if meta.get("status_log") else "(none)"),
+            )
+        if r.get("ready"):
+            result = r
+            break
+    if result is None:
+        raise ZhihuApiError(
+            f"{poll_max_s}s 内未拿到结果, meta={json.dumps(meta, ensure_ascii=False)}"
         )
-        return items, meta
-    finally:
-        if tab_opened:
-            try:
-                _post("close_tab", {}, session=session)
-            except Exception as e:
-                # 留 session 信息便于排查"哪个 tab 漏了"
-                logger.warning("close_tab 失败 (session=%s): %s", session, e)
+
+    items = result.get("items") or []
+    # 截取前 limit 条
+    items = items[:limit]
+    is_end = bool(meta.get("is_end"))
+    # 标记最后一条的 _cursor / _is_end (跟原 collector 框架兼容)
+    if items:
+        last = items[-1]
+        last["_cursor"] = f"{last.get('id', '')}|{last.get('created_time', '')}"
+        last["_is_end"] = is_end
+    logger.info(
+        "知乎用户动态抓取完成: 返回 %d / 累计 %d (per_type=%s, is_end=%s, cursor_time=%s)",
+        len(items),
+        len(result.get("items") or []),
+        json.dumps(meta.get("per_type", {}), ensure_ascii=False),
+        is_end,
+        cursor_time or "null",
+    )
+    return items, meta
