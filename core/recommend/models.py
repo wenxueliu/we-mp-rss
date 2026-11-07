@@ -14,7 +14,7 @@ class RecommendSource(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String(100), nullable=False, comment="源名称")
-    source_type = Column(String(50), nullable=False, comment="源类型：rss, opencli, wechat")
+    source_type = Column(String(50), nullable=False, comment="源类型：rss, wechat 等")
     url = Column(String(500), nullable=False, comment="源 URL 或配置")
     enabled = Column(Boolean, default=True, comment="是否启用")
     config = Column(Text, nullable=True, comment="JSON 配置")

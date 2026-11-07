@@ -31,5 +31,7 @@ from .tweet import Tweet
 # 导入微信公众号账户/文章模型
 from .wechat_account import WechatAccount
 from .wechat_article import WechatArticle
+# 导入外部RSS订阅源模型
+from .rss_source import RssSource
 # 导入基础模型
 from .base import *

@@ -12,4 +12,4 @@ from .models import (
     create_recommend_tables,
 )
 from .engine import RecommenderEngine, RecommendationResult
-from .collectors import BaseCollector, RSSCollector, OpenCLICollector, ContentItem
+from .collectors import BaseCollector, RSSCollector, ContentItem

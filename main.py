@@ -15,6 +15,13 @@ def run_collector():
 
     用法: python3 main.py collector [--poll-interval 60] [--db <连接串>]
     """
+    import logging
+    # stdlib logger (collectors.framework.poller 等模块) 默认无 handler,
+    # 输出会走 lastResort → 完全消失。basicConfig 把 poller 日志接到 stdout。
+    logging.basicConfig(
+        level=logging.INFO,
+        format='[%(levelname)s] %(name)s: %(message)s',
+    )
     import argparse
     from core.database import DB
     from collectors.framework.poller import start_polling

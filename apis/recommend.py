@@ -11,7 +11,7 @@ from core.recommend.models import (
     RecommendPreference, RecommendKnowledge, RecommendSourcePreset
 )
 from core.recommend.engine import RecommenderEngine, calculate_content_status
-from core.recommend.collectors import RSSCollector, OpenCLICollector, WechatCollector, ContentItem
+from core.recommend.collectors import RSSCollector, WechatCollector, ContentItem
 from core.queue import ContentTaskQueue
 from apis.base import success_response, error_response
 from core.auth import get_current_user
@@ -401,8 +401,6 @@ def _fetch_source_task(source_id: int, task_name: str):
         # 根据类型选择采集器
         if source.source_type == "rss":
             collector = RSSCollector()
-        elif source.source_type == "opencli":
-            collector = OpenCLICollector()
         elif source.source_type == "wechat":
             collector = WechatCollector()
         else:
@@ -477,8 +475,6 @@ async def fetch_all_sources(session=Depends(get_session)):
     for source in sources:
         if source.source_type == "rss":
             collector = RSSCollector()
-        elif source.source_type == "opencli":
-            collector = OpenCLICollector()
         elif source.source_type == "wechat":
             collector = WechatCollector()
         else:

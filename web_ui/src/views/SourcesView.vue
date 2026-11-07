@@ -18,33 +18,7 @@ const form = ref({
   fetch_interval: 24.0
 })
 
-// OpenCLI 配置选项
-const opencliPlatforms = [
-  { value: 'hackernews', label: 'HackerNews', commands: ['top', 'new', 'best', 'ask', 'show', 'job'] },
-  { value: 'reddit', label: 'Reddit', commands: ['hot', 'new', 'top', 'rising'] },
-  { value: 'bilibili', label: 'Bilibili', commands: ['hot', 'new', 'week', 'month'] },
-  { value: 'zhihu', label: '知乎', commands: ['hot', 'new'] },
-  { value: 'youtube', label: 'YouTube', commands: ['trending', 'hot'] },
-  { value: 'twitter', label: 'Twitter', commands: ['home', 'user', 'search', 'trending'] },
-  { value: 'devto', label: 'Dev.to', commands: ['top', 'recent'] },
-  { value: 'lobsters', label: 'Lobsters', commands: ['hot', 'new', 'top'] },
-  { value: 'stackoverflow', label: 'StackOverflow', commands: ['questions', 'questions tagged'] },
-]
-
-const opencliForm = ref({
-  platform: 'hackernews',
-  command: 'top',
-  limit: 10,
-})
-
-const isOpenCLI = () => form.value.source_type === 'opencli'
 const isWechat = () => form.value.source_type === 'wechat'
-
-const updateOpenCLIUrl = () => {
-  if (isOpenCLI()) {
-    form.value.url = `${opencliForm.value.platform}:${opencliForm.value.command}:${opencliForm.value.limit}`
-  }
-}
 
 // 公众号搜索
 const wechatSearchResults = ref<any[]>([])
@@ -90,7 +64,6 @@ const handleAdd = async () => {
     showAddDialog.value = false
     loadSources()
     form.value = { name: '', source_type: 'rss', url: '', enabled: true, fetch_interval: 24.0 }
-    opencliForm.value = { platform: 'hackernews', command: 'top', limit: 10 }
     wechatSearchKeyword.value = ''
     wechatSearchResults.value = []
   } catch (error) {
@@ -105,7 +78,6 @@ const handleEdit = async () => {
     showEditDialog.value = false
     loadSources()
     form.value = { name: '', source_type: 'rss', url: '', enabled: true, fetch_interval: 24.0 }
-    opencliForm.value = { platform: 'hackernews', command: 'top', limit: 10 }
   } catch (error) {
     Message.error('更新失败')
   }
@@ -119,17 +91,6 @@ const openEditDialog = (source: RecommendSource) => {
     url: source.url,
     enabled: source.enabled,
     fetch_interval: source.fetch_interval,
-  }
-  // 解析 OpenCLI URL
-  if (source.source_type === 'opencli') {
-    const parts = source.url.split(':')
-    if (parts.length >= 3) {
-      opencliForm.value = {
-        platform: parts[0],
-        command: parts[1],
-        limit: parseInt(parts[2]) || 10,
-      }
-    }
   }
   showEditDialog.value = true
 }
@@ -290,7 +251,6 @@ onMounted(() => {
         <a-form-item label="类型" required>
           <a-select v-model="form.source_type">
             <a-option value="rss">RSS</a-option>
-            <a-option value="opencli">OpenCLI</a-option>
             <a-option value="wechat">公众号</a-option>
           </a-select>
         </a-form-item>
@@ -318,24 +278,9 @@ onMounted(() => {
             </div>
           </div>
         </a-form-item>
-        <a-form-item v-else-if="!isOpenCLI()" label="URL/配置" required>
+        <a-form-item v-else label="URL/配置" required>
           <a-input v-model="form.url" placeholder="RSS URL" />
         </a-form-item>
-        <template v-else>
-          <a-form-item label="平台" required>
-            <a-select v-model="opencliForm.platform" @change="updateOpenCLIUrl">
-              <a-option v-for="p in opencliPlatforms" :key="p.value" :value="p.value">{{ p.label }}</a-option>
-            </a-select>
-          </a-form-item>
-          <a-form-item label="内容类型" required>
-            <a-select v-model="opencliForm.command" @change="updateOpenCLIUrl">
-              <a-option v-for="cmd in opencliPlatforms.find(p => p.value === opencliForm.platform)?.commands" :key="cmd" :value="cmd">{{ cmd }}</a-option>
-            </a-select>
-          </a-form-item>
-          <a-form-item label="抓取数量">
-            <a-input-number v-model="opencliForm.limit" :min="1" :max="100" @change="updateOpenCLIUrl" />
-          </a-form-item>
-        </template>
         <a-form-item label="抓取间隔（小时）">
           <a-input-number v-model="form.fetch_interval" :min="1" :max="168" />
         </a-form-item>
@@ -350,31 +295,15 @@ onMounted(() => {
         <a-form-item label="类型" required>
           <a-select v-model="form.source_type" disabled>
             <a-option value="rss">RSS</a-option>
-            <a-option value="opencli">OpenCLI</a-option>
             <a-option value="wechat">公众号</a-option>
           </a-select>
         </a-form-item>
         <a-form-item v-if="isWechat()" label="公众号">
           <span>{{ form.name }}</span>
         </a-form-item>
-        <a-form-item v-else-if="!isOpenCLI()" label="URL/配置" required>
+        <a-form-item v-else label="URL/配置" required>
           <a-input v-model="form.url" placeholder="RSS URL" />
         </a-form-item>
-        <template v-else>
-          <a-form-item label="平台" required>
-            <a-select v-model="opencliForm.platform" @change="updateOpenCLIUrl">
-              <a-option v-for="p in opencliPlatforms" :key="p.value" :value="p.value">{{ p.label }}</a-option>
-            </a-select>
-          </a-form-item>
-          <a-form-item label="内容类型" required>
-            <a-select v-model="opencliForm.command" @change="updateOpenCLIUrl">
-              <a-option v-for="cmd in opencliPlatforms.find(p => p.value === opencliForm.platform)?.commands" :key="cmd" :value="cmd">{{ cmd }}</a-option>
-            </a-select>
-          </a-form-item>
-          <a-form-item label="抓取数量">
-            <a-input-number v-model="opencliForm.limit" :min="1" :max="100" @change="updateOpenCLIUrl" />
-          </a-form-item>
-        </template>
         <a-form-item label="启用状态">
           <a-switch v-model="form.enabled" />
         </a-form-item>

@@ -251,6 +251,17 @@ def add_recommend_source_fetch_job():
     )
     print(f"已添加内容源定时抓取任务: {job_id}")
 
+def add_rss_source_fetch_job():
+    """添加外部RSS源定时抓取任务，每10分钟检查一次"""
+    from jobs.rss_source_fetch import check_and_fetch_rss_sources
+    job_id = scheduler.add_cron_job(
+        check_and_fetch_rss_sources,
+        cron_expr="0 */10 * * * *",  # 每10分钟执行
+        job_id="rss_source_fetch",
+        tag="外部RSS抓取"
+    )
+    print(f"已添加外部RSS源定时抓取任务: {job_id}")
+
 def reload_job():
     print_success("重载任务")
     scheduler.clear_all_jobs()
@@ -289,6 +300,8 @@ def start_job(job_id:str=None):
             print(f"已添加任务: {job_id}")
     # 添加内容源定时抓取任务
     add_recommend_source_fetch_job()
+    # 添加外部RSS源定时抓取任务
+    add_rss_source_fetch_job()
     scheduler.start()
     print("启动任务")
 def start_fix_article():

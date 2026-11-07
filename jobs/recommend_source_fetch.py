@@ -4,7 +4,7 @@
 """
 from datetime import datetime
 from core.recommend.models import RecommendSource, RecommendContent
-from core.recommend.collectors import RSSCollector, OpenCLICollector, WechatCollector
+from core.recommend.collectors import RSSCollector, WechatCollector
 from core.recommend.engine import RecommenderEngine, calculate_content_status
 from core.db import DB
 from core.log import logger
@@ -22,8 +22,6 @@ def fetch_recommend_source(source_id: int):
         # 根据类型选择采集器
         if source.source_type == "rss":
             collector = RSSCollector()
-        elif source.source_type == "opencli":
-            collector = OpenCLICollector()
         elif source.source_type == "wechat":
             collector = WechatCollector()
         else:
@@ -92,34 +90,37 @@ def check_and_fetch_sources():
     检查所有内容源，根据 fetch_interval 决定是否需要抓取
     这个函数会被定时调度器定期调用
     """
+    # 先用短事务读取纯数据（id/name/last_fetched_at/fetch_interval），
+    # 避免循环中途调用 fetch_recommend_source（自开自闭 session）后，
+    # 剩余 ORM 对象因旧 session 关闭变成 detached 报错
     session = DB.get_session()
     try:
-        # 获取所有启用的源
-        sources = session.query(RecommendSource).filter(RecommendSource.enabled == True).all()
-        now = datetime.utcnow()
-
-        for source in sources:
-            # 如果从未抓取过，立即抓取
-            if source.last_fetched_at is None:
-                logger.info(f"Source {source.name} never fetched, fetching now...")
-                session.commit()  # 释放当前事务，让抓取在独立事务中执行
-                fetch_recommend_source(source.id)
-                session = DB.get_session()  # 重新获取会话
-                continue
-
-            # 计算距离上次抓取的小时数
-            elapsed_hours = (now - source.last_fetched_at).total_seconds() / 3600
-
-            # 如果超过抓取间隔，执行抓取
-            if elapsed_hours >= source.fetch_interval:
-                logger.info(f"Source {source.name} elapsed {elapsed_hours:.1f}h >= {source.fetch_interval}h, fetching...")
-                session.commit()  # 释放当前事务
-                fetch_recommend_source(source.id)
-                session = DB.get_session()  # 重新获取会话
-            else:
-                logger.debug(f"Source {source.name} elapsed {elapsed_hours:.1f}h < {source.fetch_interval}h, skip")
-
+        rows = session.query(
+            RecommendSource.id,
+            RecommendSource.name,
+            RecommendSource.last_fetched_at,
+            RecommendSource.fetch_interval,
+        ).filter(RecommendSource.enabled == True).all()
     except Exception as e:
         logger.error(f"Check and fetch sources failed: {e}")
+        return
     finally:
         session.close()
+
+    now = datetime.utcnow()
+    for source_id, name, last_fetched_at, fetch_interval in rows:
+        # 如果从未抓取过，立即抓取
+        if last_fetched_at is None:
+            logger.info(f"Source {name} never fetched, fetching now...")
+            fetch_recommend_source(source_id)
+            continue
+
+        # 计算距离上次抓取的小时数
+        elapsed_hours = (now - last_fetched_at).total_seconds() / 3600
+
+        # 如果超过抓取间隔，执行抓取
+        if elapsed_hours >= fetch_interval:
+            logger.info(f"Source {name} elapsed {elapsed_hours:.1f}h >= {fetch_interval}h, fetching...")
+            fetch_recommend_source(source_id)
+        else:
+            logger.debug(f"Source {name} elapsed {elapsed_hours:.1f}h < {fetch_interval}h, skip")
