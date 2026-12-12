@@ -1,3 +1,4 @@
+import copy
 import yaml
 import sys
 import os
@@ -16,6 +17,11 @@ class Config:
         # 确保目录存在
         if os.path.dirname(self.config_path) != "":
             os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
+        # 覆盖配置（页面保存的配置写到这里，避免改动 config.yaml 的注释）
+        # 具体路径在 get_config 中按数据库位置解析（随 data 卷持久化）
+        self.overrides_path = os.getenv("CONFIG_OVERRIDES")
+        self._main_config = {}
+        self._overrides = {}
         # 加密相关配置
         self.encryption_enabled = encrypt
         self.get_config()
@@ -63,7 +69,7 @@ class Config:
             return data  # 解密失败返回原始数据
 
     def save_config(self):
-        config_to_save = self.config.copy()
+        config_to_save = copy.deepcopy(self._main_config or self.config)
         try:
                 # 生成YAML内容
                 yaml_content = yaml.dump(config_to_save)
@@ -105,32 +111,132 @@ class Config:
         try:
             with open(self.config_path, 'r', encoding='utf-8') as f:
                 content = f.read()
-                
+
                 if self.encryption_enabled:
                     try:
                         # 尝试解密整个文件内容
                         decrypted_content = self._decrypt(content)
-                        config = yaml.safe_load(decrypted_content)
+                        main_config = yaml.safe_load(decrypted_content)
                     except Exception as e:
                         print(f"解密配置文件失败: {e}")
                         sys.exit(1)
                 else:
-                    config = yaml.safe_load(content)
-                
-                if config is None:
-                    config = {}
-                
+                    main_config = yaml.safe_load(content)
+
+                if main_config is None:
+                    main_config = {}
+
+                if not self.overrides_path:
+                    self.overrides_path = self._resolve_overrides_path(main_config)
+
+                overrides = self._load_overrides()
+                self._main_config = copy.deepcopy(main_config)
+                self._overrides = overrides
+
+                config = copy.deepcopy(main_config)
+                _merge_dict(config, overrides)
                 self.config = config
                 self._config = self.replace_env_vars(config)
-               
+
                 return self.config
         except Exception as e:
             print_error(f"加载配置文件 {self.config_path} 错误: {e}")
             # sys.exit(1)
+
+    def _resolve_overrides_path(self, main_config: dict) -> str:
+        """覆盖配置默认放在 SQLite 数据文件同目录，随 data 卷持久化"""
+        env_path = os.getenv("CONFIG_OVERRIDES")
+        if env_path:
+            return env_path
+        try:
+            db_url = str(self.replace_env_vars(main_config).get("db", ""))
+        except Exception:
+            db_url = ""
+        prefix = "sqlite:///"
+        if db_url.startswith(prefix):
+            db_path = db_url[len(prefix):].split("?", 1)[0]
+            db_dir = os.path.dirname(db_path) or "."
+            return os.path.join(db_dir, "config.overrides.yaml")
+        return os.path.splitext(self.config_path)[0] + ".overrides.yaml"
+
+    def _load_overrides(self) -> dict:
+        """读取页面保存的覆盖配置，不存在时返回空 dict"""
+        if not os.path.exists(self.overrides_path):
+            return {}
+        try:
+            with open(self.overrides_path, 'r', encoding='utf-8') as f:
+                data = yaml.safe_load(f) or {}
+            if not isinstance(data, dict):
+                print_warning(f"覆盖配置 {self.overrides_path} 不是字典，已忽略")
+                return {}
+            return data
+        except Exception as e:
+            print_error(f"加载覆盖配置 {self.overrides_path} 失败: {e}")
+            return {}
+
+    def save_overrides(self):
+        """保存覆盖配置并重载"""
+        try:
+            content = yaml.safe_dump(
+                self._overrides, allow_unicode=True, sort_keys=False
+            )
+            tmp_path = self.overrides_path + ".tmp"
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                f.write(content)
+            os.replace(tmp_path, self.overrides_path)
+            self.reload()
+        except Exception as e:
+            print_error(f"保存覆盖配置失败: {e}")
+            raise
+
+    def set_overrides(self, values: dict):
+        """按点分路径写入覆盖配置"""
+        for path, value in values.items():
+            parts = path.split(".")
+            node = self._overrides
+            for part in parts[:-1]:
+                if not isinstance(node.get(part), dict):
+                    node[part] = {}
+                node = node[part]
+            node[parts[-1]] = value
+        self.save_overrides()
+
+    def remove_override(self, path: str) -> bool:
+        """删除单个覆盖项（含空父级）；返回是否删除"""
+        parts = path.split(".")
+        stack = []
+        node = self._overrides
+        for part in parts[:-1]:
+            if not isinstance(node, dict) or part not in node:
+                return False
+            stack.append((node, part))
+            node = node[part]
+        if not isinstance(node, dict) or parts[-1] not in node:
+            return False
+        del node[parts[-1]]
+
+        # 清理空的父级，避免留下 recommend: {jev: {}}
+        for parent, key in reversed(stack):
+            if isinstance(parent.get(key), dict) and not parent[key]:
+                del parent[key]
+            else:
+                break
+
+        if not self._overrides:
+            try:
+                os.remove(self.overrides_path)
+            except FileNotFoundError:
+                pass
+            self.reload()
+            return True
+        self.save_overrides()
+        return True
     def reload(self):
         self.config=self.get_config()
     def set(self,key,default:any=None):
         self.config[key] = default
+        if isinstance(self._main_config, dict):
+            self._main_config[key] = default
         self.save_config()
     def __fix(self,v:str):
         if v in ("", "''", '""', None):
@@ -166,6 +272,16 @@ class Config:
             # print_warning("Key {} not found in configuration".format(key))
             pass
         return default 
+
+def _merge_dict(base: dict, override: dict) -> dict:
+    """递归合并 override 到 base（就地修改 base）"""
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _merge_dict(base[key], value)
+        else:
+            base[key] = value
+    return base
+
 
 cfg=Config()
 def set_config(key:str,value:str):

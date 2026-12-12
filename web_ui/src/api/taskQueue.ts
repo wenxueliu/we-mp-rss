@@ -40,9 +40,10 @@ export interface AllQueuesStatus {
 export interface SchedulerJob {
   id: string;
   name: string;
+  func?: string;
   trigger: string;
   next_run_time: string | null;
-  last_run_time: string | null;
+  paused?: boolean;
 }
 
 export interface SchedulerStatus {
@@ -168,4 +169,16 @@ export const getSchedulerJobs = async (): Promise<{ jobs: SchedulerJob[]; total:
     console.error('Get scheduler jobs error:', error);
     throw error;
   }
+};
+
+export const runSchedulerJob = async (jobId: string): Promise<void> => {
+  await http.post(`/wx/task-queue/scheduler/jobs/${encodeURIComponent(jobId)}/run`);
+};
+
+export const pauseSchedulerJob = async (jobId: string): Promise<void> => {
+  await http.post(`/wx/task-queue/scheduler/jobs/${encodeURIComponent(jobId)}/pause`);
+};
+
+export const resumeSchedulerJob = async (jobId: string): Promise<void> => {
+  await http.post(`/wx/task-queue/scheduler/jobs/${encodeURIComponent(jobId)}/resume`);
 };

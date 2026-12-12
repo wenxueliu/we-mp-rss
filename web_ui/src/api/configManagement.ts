@@ -1,27 +1,24 @@
 import http from './http'
-import type { ConfigManagement, ConfigManagementUpdate } from '@/types/configManagement'
+import type {
+  ConfigSectionsResponse,
+  ConfigTestResult,
+} from '@/types/configManagement'
 
-export const listConfigs = (params?: { page?: number; pageSize?: number }) => {
-  const apiParams = {
-    offset: (params?.page || 0) * (params?.pageSize || 10),
-    limit: params?.pageSize || 10
-  }
-  return http.get<ConfigManagement>('/wx/configs', { params: apiParams })
-}
-export const getConfig = (key: string) => {
-  return http.get<ConfigManagement>(`/wx/configs/${key}`)
+export const fetchConfigSections = () => {
+  return http.get<ConfigSectionsResponse>('/wx/configs')
 }
 
-
-
-export const createConfig = (data: ConfigManagementUpdate) => {
-  return http.post('/wx/configs', data)
+export const saveConfigValues = (values: Record<string, unknown>) => {
+  return http.put('/wx/configs', { values })
 }
 
-export const updateConfig = (key: string, data: ConfigManagementUpdate) => {
-  return http.put(`/wx/configs/${key}`, data)
+export const resetConfigOverrides = (paths: string[]) => {
+  return http.post('/wx/configs/reset', { paths })
 }
 
-export const deleteConfig = (key: string) => {
-  return http.delete(`/wx/configs/${key}`)
+export const testConfigSection = (
+  section: string,
+  values?: Record<string, unknown>
+) => {
+  return http.post<ConfigTestResult>('/wx/configs/test', { section, values })
 }

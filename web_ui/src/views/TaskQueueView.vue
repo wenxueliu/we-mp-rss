@@ -205,12 +205,47 @@
         <div class="scheduler-content">
           <div class="scheduler-list" v-if="schedulerJobs.length > 0">
             <div v-for="job in schedulerJobs" :key="job.id" class="scheduler-item">
-              <span class="job-id">{{ job.id }}</span>
-              <span class="job-next">下次执行: {{ job.next_run_time || '-' }}</span>
+              <div class="job-main">
+                <span class="job-id">
+                  {{ jobLabel(job) }}
+                  <a-tag v-if="job.paused" color="orange" size="small">已暂停</a-tag>
+                </span>
+                <span class="job-next">下次执行: {{ formatJobTime(job.next_run_time) }}</span>
+                <span class="job-trigger" :title="job.trigger">
+                  {{ describeJobSchedule(job) }}
+                </span>
+              </div>
+              <a-space class="job-actions">
+                <a-button
+                  size="mini"
+                  :loading="jobAction === job.id + ':run'"
+                  @click="handleRunJob(job)"
+                >
+                  立即执行
+                </a-button>
+                <a-button
+                  v-if="!job.paused"
+                  size="mini"
+                  status="warning"
+                  :loading="jobAction === job.id + ':pause'"
+                  @click="handlePauseJob(job)"
+                >
+                  暂停
+                </a-button>
+                <a-button
+                  v-else
+                  size="mini"
+                  status="success"
+                  :loading="jobAction === job.id + ':resume'"
+                  @click="handleResumeJob(job)"
+                >
+                  恢复
+                </a-button>
+              </a-space>
             </div>
           </div>
           <div v-else class="no-task">
-            <span>暂无定时任务</span>
+            <span>{{ schedulerStatus.running ? '暂无定时任务' : '调度器未启动' }}</span>
           </div>
         </div>
       </div>
@@ -232,6 +267,9 @@ import {
   clearHistory,
   getSchedulerStatus,
   getSchedulerJobs,
+  runSchedulerJob,
+  pauseSchedulerJob,
+  resumeSchedulerJob,
   getQueueHistory,
   type QueueStatus,
   type SchedulerStatus,
@@ -415,6 +453,79 @@ const refreshAll = async () => {
     Message.error(error.message || '加载数据失败')
   } finally {
     loading.value = false
+  }
+}
+
+// 定时任务操作
+const jobAction = ref('')
+
+const JOB_LABELS: Record<string, string> = {
+  recommend_source_fetch: '推荐内容源抓取',
+  rss_source_fetch: '外部 RSS 抓取',
+  recommend_jev_score: 'JEV 兴趣打分',
+}
+
+const jobLabel = (job: SchedulerJob) => {
+  if (JOB_LABELS[job.id]) return JOB_LABELS[job.id]
+  return /^\d+$/.test(job.id) ? `消息任务 #${job.id}` : job.id
+}
+
+const JOB_SCHEDULES: Record<string, string> = {
+  recommend_source_fetch: '每 10 分钟',
+  rss_source_fetch: '每 10 分钟',
+  recommend_jev_score: '每 30 分钟',
+}
+
+const describeJobSchedule = (job: SchedulerJob) => {
+  if (JOB_SCHEDULES[job.id]) return JOB_SCHEDULES[job.id]
+  const minute = job.trigger.match(/minute='([^']+)'/)?.[1]
+  const hour = job.trigger.match(/hour='([^']+)'/)?.[1]
+  if (minute && hour) return `${hour}:${minute}`
+  return '自定义 Cron'
+}
+
+const formatJobTime = (value: string | null) => {
+  if (!value) return '-'
+  const date = new Date(value)
+  return isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false })
+}
+
+const handleRunJob = async (job: SchedulerJob) => {
+  jobAction.value = job.id + ':run'
+  try {
+    await runSchedulerJob(job.id)
+    Message.success(`已触发：${jobLabel(job)}`)
+    setTimeout(refreshAll, 500)
+  } catch (error: any) {
+    Message.error(error?.message || '执行失败')
+  } finally {
+    jobAction.value = ''
+  }
+}
+
+const handlePauseJob = async (job: SchedulerJob) => {
+  jobAction.value = job.id + ':pause'
+  try {
+    await pauseSchedulerJob(job.id)
+    Message.success(`已暂停：${jobLabel(job)}`)
+    await refreshAll()
+  } catch (error: any) {
+    Message.error(error?.message || '暂停失败')
+  } finally {
+    jobAction.value = ''
+  }
+}
+
+const handleResumeJob = async (job: SchedulerJob) => {
+  jobAction.value = job.id + ':resume'
+  try {
+    await resumeSchedulerJob(job.id)
+    Message.success(`已恢复：${jobLabel(job)}`)
+    await refreshAll()
+  } catch (error: any) {
+    Message.error(error?.message || '恢复失败')
+  } finally {
+    jobAction.value = ''
   }
 }
 
@@ -754,12 +865,33 @@ onUnmounted(() => {
 
 .scheduler-item {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 6px 10px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 8px 10px;
   background: var(--color-bg-2);
   border-radius: 4px;
   font-size: 12px;
+}
+
+.job-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.scheduler-item .job-trigger {
+  color: var(--color-text-3);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-actions {
+  flex-shrink: 0;
 }
 
 .scheduler-item .job-id {
@@ -831,7 +963,14 @@ onUnmounted(() => {
   }
   
   .scheduler-item {
-    padding: 5px 8px;
+    flex-direction: column;
+    align-items: flex-start;
+    padding: 8px;
+  }
+
+  .job-actions {
+    width: 100%;
+    justify-content: flex-end;
   }
 }
 </style>

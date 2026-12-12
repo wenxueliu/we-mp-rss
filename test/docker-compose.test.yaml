@@ -16,6 +16,8 @@ services:
       # 禁用内置 Redis（队列状态仅在进程内共享，见 core/queue/queue.py）
       REDIS_SERVER_ENABLED: "False"
       REDIS_URL: ""
+      # 宿主机授权桥接：容器内轮询此共享文件注入微信登录态（宿主机 daemon 见 host_auth/）
+      HOST_WX_LOGIN_FILE: /app/test/data/host_wx_login.json
     ports:
       - "25809:8001"
     volumes:

@@ -175,6 +175,54 @@ async def get_scheduler_jobs(
         logger.error(f"Get scheduler jobs error: {str(e)}")
         return error_response(code=500, message=str(e))
 
+@router.post("/scheduler/jobs/{job_id}/run", summary="立即执行定时任务")
+async def run_scheduler_job(
+    job_id: str,
+    current_user: dict = Depends(get_current_user_or_ak)
+):
+    try:
+        from jobs.mps import scheduler
+        scheduler.run_job_now(job_id)
+        return success_response(data={"job_id": job_id, "triggered": True})
+    except ValueError as e:
+        return error_response(code=404, message=str(e))
+    except Exception as e:
+        logger.error(f"Run scheduler job error: {str(e)}")
+        return error_response(code=500, message=str(e))
+
+
+@router.post("/scheduler/jobs/{job_id}/pause", summary="暂停定时任务")
+async def pause_scheduler_job(
+    job_id: str,
+    current_user: dict = Depends(get_current_user_or_ak)
+):
+    try:
+        from jobs.mps import scheduler
+        scheduler.pause_job(job_id)
+        return success_response(data={"job_id": job_id, "paused": True})
+    except ValueError as e:
+        return error_response(code=404, message=str(e))
+    except Exception as e:
+        logger.error(f"Pause scheduler job error: {str(e)}")
+        return error_response(code=500, message=str(e))
+
+
+@router.post("/scheduler/jobs/{job_id}/resume", summary="恢复定时任务")
+async def resume_scheduler_job(
+    job_id: str,
+    current_user: dict = Depends(get_current_user_or_ak)
+):
+    try:
+        from jobs.mps import scheduler
+        scheduler.resume_job(job_id)
+        return success_response(data={"job_id": job_id, "resumed": True})
+    except ValueError as e:
+        return error_response(code=404, message=str(e))
+    except Exception as e:
+        logger.error(f"Resume scheduler job error: {str(e)}")
+        return error_response(code=500, message=str(e))
+
+
 
 @router.websocket("/ws")
 async def queue_websocket(websocket: WebSocket, token: Optional[str] = None):

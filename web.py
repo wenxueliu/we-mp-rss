@@ -12,6 +12,7 @@ from apis.article import router as article_router
 from apis.mps import router as wx_router
 from apis.res import router as res_router
 from apis.rss import router as rss_router,feed_router
+from apis.rss_source import router as rss_source_router
 from apis.config_management import router as config_router
 from apis.message_task import router as task_router
 from apis.sys_info import router as sys_info_router
@@ -31,6 +32,7 @@ from views import router as views_router
 import apis
 import os
 from core.config import cfg,VERSION,API_BASE
+from core.print import print_info, print_warning, print_error
 from starlette.middleware.base import BaseHTTPMiddleware
 from core.access_log import AccessLogMiddleware
 
@@ -107,6 +109,7 @@ api_router.include_router(filter_rule_router)
 api_router.include_router(task_queue_router)
 api_router.include_router(proxy_router)
 api_router.include_router(recommend_router)
+api_router.include_router(rss_source_router)
 api_router.include_router(search_router)
 api_router.include_router(collector_router)
 
@@ -145,3 +148,54 @@ async def serve_vue_app(request: Request, path: str):
 async def serve_root(request: Request):
     """处理根路由"""
     return await serve_vue_app(request, "")
+
+# 宿主机授权桥接：轮询共享文件注入微信登录态（见 driver/host_auth_bridge.py）
+@app.on_event("startup")
+async def start_host_auth_bridge():
+    from driver.host_auth_bridge import start_bridge
+    start_bridge()
+
+
+@app.on_event("startup")
+async def start_scheduler_service():
+    """在应用进程内启动内置定时任务
+
+    之前 main.py 在 uvicorn.run 之前起线程，reload 模式下调度器在父进程、
+    API 在子进程，导致任务状态不可见、配置热更新不同步。
+    """
+    if os.getenv("WERSS_RUN_SCHEDULER") != "1":
+        return
+    if not cfg.get("server.enable_job", False):
+        print_warning("未开启定时任务")
+        return
+    try:
+        workers = int(cfg.get("server.threads", 1) or 1)
+    except (TypeError, ValueError):
+        workers = 1
+    if workers > 1:
+        print_warning("server.threads > 1，跳过内置定时任务，避免多进程重复执行")
+        return
+
+    def _bootstrap():
+        try:
+            from jobs import start_job
+            start_job()
+        except Exception as e:
+            print_error(f"启动定时任务失败: {e}")
+
+    import threading
+    threading.Thread(
+        target=_bootstrap, daemon=True, name="scheduler-bootstrap"
+    ).start()
+    print_info("定时任务启动中...")
+
+
+@app.on_event("shutdown")
+async def stop_scheduler_service():
+    if os.getenv("WERSS_RUN_SCHEDULER") != "1":
+        return
+    try:
+        from jobs.mps import scheduler
+        scheduler.shutdown(wait=False)
+    except Exception:
+        pass

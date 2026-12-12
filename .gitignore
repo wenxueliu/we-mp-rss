@@ -46,3 +46,8 @@ bin/
 # Expo UI 改造后 (559e5251) 主题切换功能内联到 web_ui/src/,不再使用
 # 此独立文件;但部分 build 流程可能仍会生成,永久屏蔽防污染
 static/js/theme.js
+
+# 宿主机授权 daemon 运行时产物
+host_auth/daemon.pid
+host_auth/daemon.log
+config.overrides.yaml

@@ -128,9 +128,9 @@ if __name__ == '__main__':
     DB.create_tables()
 
     if  cfg.args.job =="True" and cfg.get("server.enable_job",False):
-        from jobs import start_job
-        threading.Thread(target=start_job,daemon=False).start()
-        print_success("已开启定时任务")
+        # 交给 FastAPI startup 在应用进程内启动，避免 reload 模式下调度器与 API 分属不同进程
+        os.environ["WERSS_RUN_SCHEDULER"] = "1"
+        print_success("定时任务将在应用启动后运行")
     else:
         print_warning("未开启定时任务")
     

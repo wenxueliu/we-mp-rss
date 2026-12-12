@@ -7,7 +7,6 @@ import ChangePassword from "../views/ChangePassword.vue";
 import EditUser from "../views/EditUser.vue";
 import WeChatMpManagement from "../views/WeChatMpManagement.vue";
 import ConfigList from "../views/ConfigList.vue";
-import ConfigDetail from "../views/ConfigDetail.vue";
 import MessageTaskList from "../views/MessageTaskList.vue";
 import MessageTaskForm from "../views/MessageTaskForm.vue";
 import NovelReader from "../views/NovelReader.vue";
@@ -69,13 +68,7 @@ const routes = [
       },
       {
         path: "configs/:key",
-        name: "ConfigDetail",
-        component: ConfigDetail,
-        props: true,
-        meta: {
-          requiresAuth: true,
-          permissions: ["config:view"],
-        },
+        redirect: "/configs",
       },
       {
         path: "message-tasks",

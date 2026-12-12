@@ -276,10 +276,49 @@ class TaskScheduler:
                 'id': job.id,
                 'name': job.name,
                 'trigger': str(job.trigger),
+                'func': getattr(job.func, '__name__', str(job.func)),
                 'next_run_time': job.next_run_time.isoformat() if job.next_run_time else None,
-                'last_run_time': job.last_run_time.isoformat() if job.last_run_time else None,
-                'last_run_result': job.last_run_result
+                'paused': job.next_run_time is None,
             }
+
+
+    def run_job_now(self, job_id: str) -> bool:
+        """立即在后台线程执行一次任务（不影响原有调度）"""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise ValueError(f"Job {job_id} not found")
+            func = job.func
+            args = job.args or ()
+            kwargs = job.kwargs or {}
+
+        threading.Thread(
+            target=func,
+            args=args,
+            kwargs=kwargs,
+            daemon=True,
+            name=f"job-now-{job_id}",
+        ).start()
+        logger.info(f"Job {job_id} triggered manually")
+        return True
+
+    def pause_job(self, job_id: str) -> bool:
+        """暂停任务"""
+        with self._lock:
+            if job_id not in self._jobs:
+                raise ValueError(f"Job {job_id} not found")
+            self._scheduler.pause_job(job_id)
+            logger.info(f"Job {job_id} paused")
+            return True
+
+    def resume_job(self, job_id: str) -> bool:
+        """恢复任务"""
+        with self._lock:
+            if job_id not in self._jobs:
+                raise ValueError(f"Job {job_id} not found")
+            self._scheduler.resume_job(job_id)
+            logger.info(f"Job {job_id} resumed")
+            return True
 
 if __name__ == "__main__":
     # 示例用法
