@@ -44,6 +44,10 @@ class RecommendContent(Base):
     tags = Column(Text, nullable=True, comment="标签，JSON 数组")
     freshness_score = Column(Float, default=0.0, comment="新鲜度分数 0-100")
     recommendation_score = Column(Float, default=0.0, comment="推荐分数 0-100")
+    jev_like_prob = Column(Float, nullable=True, comment="JEV 预测喜欢概率 0-1")
+    jev_decision = Column(String(20), nullable=True, comment="JEV 预测结论：like, dislike, neutral")
+    jev_scored_at = Column(DateTime, nullable=True, comment="JEV 打分时间")
+    jev_profile_version = Column(String(64), nullable=True, comment="打分所用兴趣画像版本")
     status = Column(String(50), default="pending", comment="状态：pending, recommended, accepted, rejected")
     is_processed = Column(Boolean, default=False, comment="是否已处理")
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -74,8 +78,10 @@ class RecommendInteraction(Base):
     content = relationship("RecommendContent", back_populates="interactions")
 
     __table_args__ = (
-        Index("idx_interaction_user_content", "user_id", "content_id", unique=True),
+        # 非唯一：同一内容允许保留"先跳过、后喜欢"的历史，画像与校准取最新一条
+        Index("idx_interaction_user_content", "user_id", "content_id"),
         Index("idx_interaction_action", "action"),
+        Index("idx_interaction_content", "content_id"),
     )
 
 
@@ -95,6 +101,17 @@ class RecommendPreference(Base):
     blocked_sources = Column(Text, default="[]", comment="屏蔽来源 JSON 数组")
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class RecommendTasteProfile(Base):
+    """兴趣画像缓存表（标题级提炼结果，低频重建）"""
+    __tablename__ = "recommend_taste_profiles"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String(100), nullable=False, unique=True, index=True, comment="用户 ID")
+    version = Column(String(64), nullable=False, comment="画像版本：interaction 最大 ID + 数量")
+    profile_json = Column(Text, nullable=False, comment="画像 JSON")
+    built_at = Column(DateTime, default=datetime.utcnow, comment="构建时间")
 
 
 class RecommendKnowledge(Base):

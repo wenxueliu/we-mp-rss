@@ -251,6 +251,17 @@ def add_recommend_source_fetch_job():
     )
     print(f"已添加内容源定时抓取任务: {job_id}")
 
+def add_recommend_jev_score_job():
+    """添加 JEV 兴趣打分任务，每30分钟检查一次（未启用时任务空转）"""
+    from jobs.recommend_jev_score import score_recommend_contents
+    job_id = scheduler.add_cron_job(
+        score_recommend_contents,
+        cron_expr="0 */30 * * * *",  # 每30分钟执行
+        job_id="recommend_jev_score",
+        tag="JEV兴趣打分"
+    )
+    print(f"已添加JEV兴趣打分任务: {job_id}")
+
 def add_rss_source_fetch_job():
     """添加外部RSS源定时抓取任务，每10分钟检查一次"""
     from jobs.rss_source_fetch import check_and_fetch_rss_sources
@@ -302,6 +313,8 @@ def start_job(job_id:str=None):
     add_recommend_source_fetch_job()
     # 添加外部RSS源定时抓取任务
     add_rss_source_fetch_job()
+    # 添加JEV兴趣打分任务
+    add_recommend_jev_score_job()
     scheduler.start()
     print("启动任务")
 def start_fix_article():

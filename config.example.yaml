@@ -178,3 +178,18 @@ recommend:
   fetch_interval_hours: ${RECOMMEND_FETCH_INTERVAL_HOURS:-6}
   # 偏好学习
   learning_rate: ${RECOMMEND_LEARNING_RATE:-0.1}
+  # JEV 兴趣打分（标题级，低频）
+  jev:
+    enabled: ${RECOMMEND_JEV_ENABLED:-False}
+    base_url: ${JEV_BASE_URL:-https://api.commandcode.ai/provider/v1/systemone}
+    api_key: ${CMD_API_KEY:-}
+    model: ${JEV_MODEL:-typesafe/jev}
+    batch_size: ${JEV_BATCH_SIZE:-20}
+    score_limit: ${JEV_SCORE_LIMIT:-200}
+    timeout: ${JEV_TIMEOUT:-15}
+    like_threshold: ${JEV_LIKE_THRESHOLD:-0.65}
+    dislike_threshold: ${JEV_DISLIKE_THRESHOLD:-0.35}
+    min_history: ${JEV_MIN_HISTORY:-5}
+    max_interactions: ${JEV_MAX_INTERACTIONS:-300}
+    max_exemplars: ${JEV_MAX_EXEMPLARS:-15}
+    profile_ttl_hours: ${JEV_PROFILE_TTL_HOURS:-24}

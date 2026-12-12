@@ -15,6 +15,9 @@ export interface RecommendContent {
   published_at?: string
   tags: string[]
   recommendation_score: number
+  jev_like_prob?: number | null
+  jev_decision?: 'like' | 'dislike' | 'neutral' | null
+  jev_scored_at?: string | null
   freshness: number
   preference_match: number
   quality: number
@@ -92,8 +95,21 @@ export const getContents = (params: {
 /**
  * 用户交互
  */
-export const interact = (contentId: number, action: 'like' | 'dislike' | 'skip' | 'view') => {
-  return http.post<{ code: number; data: { preferences_updated: boolean } }>(`/wx/recommend/contents/${contentId}/interact`, { action })
+export const interact = (
+  contentId: number,
+  action: 'like' | 'dislike' | 'skip' | 'view',
+  rank?: number
+) => {
+  return http.post<{
+    code: number
+    data: {
+      preferences_updated: boolean
+      action: string
+      weight: number
+      scored: boolean
+      jev_like_prob: number | null
+    }
+  }>(`/wx/recommend/contents/${contentId}/interact`, { action, rank })
 }
 
 /**

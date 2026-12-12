@@ -1,5 +1,5 @@
 """推荐模块 API 路由"""
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 from datetime import datetime
@@ -11,6 +11,12 @@ from core.recommend.models import (
     RecommendPreference, RecommendKnowledge, RecommendSourcePreset
 )
 from core.recommend.engine import RecommenderEngine, calculate_content_status
+from core.recommend.interactions import (
+    PREFERENCE_ACTIONS,
+    VALID_ACTIONS,
+    parse_snapshot,
+    record_interaction,
+)
 from core.recommend.collectors import RSSCollector, WechatCollector, ContentItem
 from core.queue import ContentTaskQueue
 from apis.base import success_response, error_response
@@ -21,7 +27,8 @@ router = APIRouter(prefix="/recommend", tags=["推荐"])
 
 # Pydantic 模型
 class InteractRequest(BaseModel):
-    action: str = Field(..., description="操作类型：like, dislike, skip, view")
+    action: str = Field(..., description="操作类型：like, dislike, skip, view, save")
+    rank: Optional[int] = Field(None, ge=0, description="在推荐列表中的位置，从 0 开始")
 
 class PreferencesUpdateRequest(BaseModel):
     topic_weights: Optional[Dict[str, float]] = None
@@ -30,6 +37,15 @@ class PreferencesUpdateRequest(BaseModel):
     preferred_length_max: Optional[int] = None
     novelty_preference: Optional[float] = None
     quality_threshold: Optional[float] = None
+
+class ContentUpdateRequest(BaseModel):
+    status: Optional[str] = Field(None, description="状态：pending, recommended, accepted, rejected")
+    jev_like_prob: Optional[float] = Field(None, ge=0, le=1, description="JEV 喜欢概率 0-1")
+    jev_decision: Optional[str] = Field(None, description="JEV 结论：like, dislike, neutral")
+
+class ScoreRequest(BaseModel):
+    limit: Optional[int] = Field(None, ge=1, le=1000, description="本次最多打分数量")
+    force: bool = Field(False, description="忽略缓存，重新打分")
 
 class SourceCreateRequest(BaseModel):
     name: str
@@ -48,6 +64,27 @@ class SourceUpdateRequest(BaseModel):
 
 def get_session():
     return DB.get_session()
+
+
+def _apply_preference_update(session, content, action: str, user_id: str) -> bool:
+    """按动作更新主题权重；view 等弱信号不改偏好"""
+    pref_action = PREFERENCE_ACTIONS.get(action)
+    if not pref_action:
+        return False
+
+    prefs = session.query(RecommendPreference).filter(RecommendPreference.user_id == user_id).first()
+    if not prefs:
+        prefs = RecommendPreference(user_id=user_id)
+        session.add(prefs)
+
+    engine = RecommenderEngine()
+    current_prefs = {
+        "topic_weights": json.loads(prefs.topic_weights) if prefs.topic_weights else {},
+        "blocked_topics": json.loads(prefs.blocked_topics) if prefs.blocked_topics else [],
+    }
+    updated_prefs = engine.update_user_preferences(current_prefs, content, pref_action)
+    prefs.topic_weights = json.dumps(updated_prefs.get("topic_weights", {}))
+    return True
 
 
 @router.get("/contents")
@@ -89,6 +126,9 @@ async def get_contents(
             "published_at": (c.published_at or c.created_at).isoformat() if (c.published_at or c.created_at) else None,
             "tags": json.loads(c.tags) if c.tags else [],
             "recommendation_score": result.score,
+            "jev_like_prob": c.jev_like_prob,
+            "jev_decision": c.jev_decision,
+            "jev_scored_at": c.jev_scored_at.isoformat() if c.jev_scored_at else None,
             "freshness": result.freshness,
             "preference_match": result.preference_match,
             "quality": result.quality,
@@ -106,43 +146,92 @@ async def get_contents(
     })
 
 
+@router.put("/contents/{content_id}")
+async def update_content(content_id: int, request: ContentUpdateRequest, session=Depends(get_session)):
+    """更新内容（状态 / JEV 预测结果）"""
+    content = session.query(RecommendContent).filter(RecommendContent.id == content_id).first()
+    if not content:
+        return error_response(404, "内容不存在")
+
+    if request.status is not None:
+        if request.status not in ("pending", "recommended", "not_recommended", "accepted", "rejected"):
+            return error_response(400, "非法状态")
+        content.status = request.status
+
+    if request.jev_decision is not None:
+        if request.jev_decision not in ("like", "dislike", "neutral"):
+            return error_response(400, "非法 JEV 结论")
+        content.jev_decision = request.jev_decision
+
+    if request.jev_like_prob is not None:
+        content.jev_like_prob = request.jev_like_prob
+
+    if request.jev_like_prob is not None or request.jev_decision is not None:
+        content.jev_scored_at = datetime.utcnow()
+
+    session.commit()
+    return success_response({
+        "id": content.id,
+        "status": content.status,
+        "jev_like_prob": content.jev_like_prob,
+        "jev_decision": content.jev_decision,
+    })
+
+
+@router.post("/contents/score")
+async def score_contents(request: Optional[ScoreRequest] = None):
+    """触发一次 JEV 兴趣打分（低频操作）"""
+    from core.recommend.jev_scorer import score_pending_contents
+    request = request or ScoreRequest()
+    result = score_pending_contents(limit=request.limit, force=request.force)
+    return success_response(result)
+
+
+@router.get("/taste-profile")
+async def get_taste_profile(force: bool = False, session=Depends(get_session)):
+    """查看当前兴趣画像（调试/展示用）"""
+    from core.recommend.taste import TasteProfileBuilder
+    profile = TasteProfileBuilder().get_or_build(session, force=force)
+    if not profile:
+        return success_response({"available": False})
+    return success_response({"available": True, "profile": profile})
+
+
 @router.post("/contents/{content_id}/interact")
 async def interact(content_id: int, request: InteractRequest, session=Depends(get_session)):
-    """用户交互"""
+    """用户交互
+
+    写入 recommend_interactions，并把交互发生时的 JEV 预测快照进 extra_data；
+    like/save → accepted，dislike → rejected；view/save 不隐藏卡片。
+    """
+    if request.action not in VALID_ACTIONS:
+        return error_response(400, "非法操作类型")
+
     content = session.query(RecommendContent).filter(RecommendContent.id == content_id).first()
     if not content:
         return error_response(404, "内容不存在")
 
     user_id = "default"  # TODO: 从认证获取
 
-    # 记录交互
-    interaction = RecommendInteraction(
-        user_id=user_id,
-        content_id=content_id,
-        action=request.action,
+    interaction = record_interaction(
+        session, content, request.action, user_id=user_id, rank=request.rank
     )
-    session.add(interaction)
 
-    # 标记内容为已处理（从推荐列表隐藏）
-    content.is_processed = True
+    prefs_updated = _apply_preference_update(session, content, request.action, user_id)
 
-    # 更新偏好
-    prefs = session.query(RecommendPreference).filter(RecommendPreference.user_id == user_id).first()
-    if not prefs:
-        prefs = RecommendPreference(user_id=user_id)
-        session.add(prefs)
-
-    engine = RecommenderEngine()
-    current_prefs = {
-        "topic_weights": json.loads(prefs.topic_weights) if prefs.topic_weights else {},
-        "blocked_topics": json.loads(prefs.blocked_topics) if prefs.blocked_topics else [],
+    scored = content.jev_like_prob is not None
+    payload = {
+        "preferences_updated": prefs_updated,
+        "action": interaction.action,
+        "weight": interaction.weight,
+        "scored": scored,
+        "jev_like_prob": content.jev_like_prob,
+        "jev_profile_version": content.jev_profile_version,
+        "status": content.status,
+        "is_processed": content.is_processed,
     }
-    updated_prefs = engine.update_user_preferences(current_prefs, content, request.action)
-    prefs.topic_weights = json.dumps(updated_prefs.get("topic_weights", {}))
-
     session.commit()
-
-    return success_response({"preferences_updated": True})
+    return success_response(payload)
 
 
 @router.get("/interactions")
@@ -167,6 +256,8 @@ async def get_interactions(
         items.append({
             "id": i.id,
             "action": i.action,
+            "weight": i.weight,
+            "snapshot": parse_snapshot(i.extra_data),
             "created_at": i.created_at.isoformat() if i.created_at else None,
             "content": {
                 "id": content.id,
@@ -273,18 +364,25 @@ async def get_knowledge(
 
 
 @router.post("/knowledge")
-async def save_to_knowledge(content_id: int, session=Depends(get_session)):
-    """保存到知识库"""
+async def save_to_knowledge(
+    content_id: int = Body(..., embed=True, description="内容 ID"),
+    session=Depends(get_session),
+):
+    """保存到知识库（同时记一条 save 交互，作为 JEV 校准的强正样本）"""
     user_id = "default"  # TODO: 从认证获取
     content = session.query(RecommendContent).filter(RecommendContent.id == content_id).first()
     if not content:
         return error_response(404, "内容不存在")
+
+    record_interaction(session, content, "save", user_id=user_id)
+    _apply_preference_update(session, content, "save", user_id)
 
     existing = session.query(RecommendKnowledge).filter(
         RecommendKnowledge.content_id == content_id,
         RecommendKnowledge.user_id == user_id
     ).first()
     if existing:
+        session.commit()
         return success_response({"id": existing.id})
 
     knowledge = RecommendKnowledge(
@@ -295,9 +393,11 @@ async def save_to_knowledge(content_id: int, session=Depends(get_session)):
         tags=content.tags,
     )
     session.add(knowledge)
+    session.flush()
+    knowledge_id = knowledge.id
     session.commit()
 
-    return success_response({"id": knowledge.id})
+    return success_response({"id": knowledge_id})
 
 
 @router.delete("/knowledge/{knowledge_id}")

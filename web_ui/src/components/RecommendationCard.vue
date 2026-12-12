@@ -13,6 +13,7 @@
           <a-tag color="arcoblue">推荐 {{ item.recommendation_score }}</a-tag>
           <a-tag>新鲜 {{ item.freshness }}</a-tag>
           <a-tag color="green">偏好 {{ item.preference_match }}</a-tag>
+          <a-tag v-if="hasJevScore" :color="jevTagColor">{{ jevTagText }}</a-tag>
         </div>
         <div class="actions" @click.stop>
           <a-button type="primary" size="small" @click="handleInteract('like')">
@@ -30,13 +31,32 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { Message } from '@arco-design/web-vue'
 import { interact, saveToKnowledge } from '@/api/recommend'
 import type { RecommendContent } from '@/api/recommend'
 
 const props = defineProps<{
   item: RecommendContent
+  rank?: number
 }>()
+
+const hasJevScore = computed(() => props.item.jev_like_prob != null)
+
+const jevTagText = computed(() => {
+  const prob = props.item.jev_like_prob
+  if (prob == null) return ''
+  const percent = Math.round(prob * 100)
+  if (props.item.jev_decision === 'like') return `预测：可能喜欢 ${percent}%`
+  if (props.item.jev_decision === 'dislike') return `预测：可能不感兴趣 ${percent}%`
+  return `预测：一般 ${percent}%`
+})
+
+const jevTagColor = computed(() => {
+  if (props.item.jev_decision === 'like') return 'green'
+  if (props.item.jev_decision === 'dislike') return 'red'
+  return 'gray'
+})
 
 const emit = defineEmits<{
   (e: 'interact', action: string): void
@@ -44,7 +64,7 @@ const emit = defineEmits<{
 
 const handleInteract = async (action: string) => {
   try {
-    await interact(props.item.id, action as 'like' | 'dislike' | 'skip' | 'view')
+    await interact(props.item.id, action as 'like' | 'dislike' | 'skip' | 'view', props.rank)
     Message.success('已记录')
     emit('interact', action)
   } catch (error) {
@@ -62,7 +82,11 @@ const handleSave = async () => {
 }
 
 const openUrl = (url: string) => {
+  // 先同步打开（避免异步等待后被浏览器拦截弹窗），再记一次 view 作为隐式正样本
   window.open(url, '_blank')
+  interact(props.item.id, 'view', props.rank).catch(() => {
+    // 记录失败不影响阅读
+  })
 }
 
 const formatDate = (dateStr: string) => {

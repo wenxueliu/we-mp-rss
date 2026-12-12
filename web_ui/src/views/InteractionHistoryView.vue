@@ -13,6 +13,7 @@ const filterAction = ref('')
 
 const actionLabels: Record<string, string> = {
   like: '👍 喜欢',
+  save: '📚 收藏',
   dislike: '👎 不感兴趣',
   skip: '⏭️ 跳过',
   view: '👁️ 浏览',
@@ -20,6 +21,7 @@ const actionLabels: Record<string, string> = {
 
 const actionColors: Record<string, string> = {
   like: 'green',
+  save: 'orange',
   dislike: 'red',
   skip: 'gray',
   view: 'arcoblue',
@@ -68,6 +70,7 @@ onMounted(() => {
           <a-select v-model="filterAction" placeholder="筛选操作" allow-clear style="width: 140px">
             <a-option value="">全部</a-option>
             <a-option value="like">👍 喜欢</a-option>
+            <a-option value="save">📚 收藏</a-option>
             <a-option value="dislike">👎 不感兴趣</a-option>
             <a-option value="skip">⏭️ 跳过</a-option>
             <a-option value="view">👁️ 浏览</a-option>

@@ -137,9 +137,10 @@ onMounted(() => {
       <!-- 搜索有结果 -->
       <div v-else-if="isSearchActive && searchResults.length > 0">
         <RecommendationCard
-          v-for="item in searchResults"
+          v-for="(item, index) in searchResults"
           :key="item.id"
           :item="item as RecommendContent"
+          :rank="index"
           @interact="handleInteract"
         />
       </div>
@@ -156,9 +157,10 @@ onMounted(() => {
 
         <div v-else>
           <RecommendationCard
-            v-for="item in contents"
+            v-for="(item, index) in contents"
             :key="item.id"
             :item="item"
+            :rank="(page - 1) * pageSize + index"
             @interact="handleInteract"
           />
 
