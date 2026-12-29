@@ -41,6 +41,7 @@ class TestTwitterCollectorCursor(unittest.TestCase):
         query_chain.exists.return_value = query_chain
         query_chain.scalar.return_value = False   # dedup: not exists
         query_chain.first.return_value = None     # 不存在的查询结果
+        query_chain.order_by.return_value = query_chain
         # commit / add / rollback 不抛
         self.db.commit.return_value = None
         self.db.add.return_value = None
@@ -114,6 +115,7 @@ class TestTwitterCollectorCursor(unittest.TestCase):
 
         first_call_kwargs = self.adapter.fetch_timeline_page.call_args_list[0].kwargs
         self.assertEqual(first_call_kwargs.get("cursor"), "")
+        self.assertTrue(first_call_kwargs.get("reset"))
 
     @patch("collectors.twitter.collector.CollectorMetadataRepo")
     @patch("collectors.twitter.collector.DB.get_session")
@@ -135,35 +137,34 @@ class TestTwitterCollectorCursor(unittest.TestCase):
 
         first_call_kwargs = self.adapter.fetch_timeline_page.call_args_list[0].kwargs
         self.assertEqual(first_call_kwargs.get("cursor"), "")
+        self.assertTrue(first_call_kwargs.get("reset"))
         # 全量不应读 metadata
         self.metadata_repo.get_last_cursor.assert_not_called()
 
     @patch("collectors.twitter.collector.CollectorMetadataRepo")
     @patch("collectors.twitter.collector.DB.get_session")
-    def test_duplicate_in_page_advances_cursor(
+    def test_duplicate_in_page_saves_only_new(
         self, mock_get_session, mock_repo_cls,
     ):
-        """增量遇重复：用本页返回的新 cursor 推进（避免死循环在同页）
-
-        关键修复点：旧代码用 outer scope 的 cursor，导致下轮还在同一页拉
-        """
+        """同一页出现已入库推文：只保存新推文，不阻断本轮快照。"""
         mock_get_session.return_value = self.db
         mock_repo_cls.return_value = self.metadata_repo
         self.metadata_repo.get_last_cursor.return_value = "OLD_CURSOR"
 
-        # DB dedup + recommend exists check：共 3 次 scalar() 调用
+        # DB dedup + recommend exists check：标量调用依次为
+        # 0) cutoff 用的 MAX(tweet_timestamp) → 空
         # 1) tweet 401 dedup → False (save)
         # 2) tweet 401 recommend exists → False (写 recommend)
-        # 3) tweet 402 dedup → True (重复，立即停)
+        # 3) tweet 402 dedup → True (重复，跳过)
         query_chain = self.db.query.return_value
-        query_chain.scalar.side_effect = [False, False, True]
+        query_chain.scalar.side_effect = [False, False, False, True]
 
         page1_tweets = [_make_tweet("401"), _make_tweet("402")]
         self.adapter.fetch_timeline_page.return_value = (
             page1_tweets,
             SyncResult(
                 status=CollectorStatus.SUCCESS,
-                cursor="CURSOR_AFTER_PAGE",
+                cursor="",
                 items_total=2,
             ),
         )
@@ -171,9 +172,8 @@ class TestTwitterCollectorCursor(unittest.TestCase):
         collector = self._make_collector()
         result = collector.sync(SyncType.INCREMENTAL)
 
-        # 修复点：返回的 cursor 必须是本轮的 result.cursor，不是旧 cursor
-        self.assertEqual(result.cursor, "CURSOR_AFTER_PAGE")
-        self.assertEqual(result.status, CollectorStatus.DUPLICATE)
+        self.assertEqual(result.cursor, "")
+        self.assertEqual(result.status, CollectorStatus.SUCCESS)
         self.assertEqual(result.items_fetched, 1)
 
     @patch("collectors.twitter.collector.CollectorMetadataRepo")

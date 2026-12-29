@@ -6,7 +6,6 @@ if cfg.get("redis.server.enabled", False):
         run_redis_server(config_path="config.yaml")
 from core.print import print_warning, print_info, print_success
 import threading
-from driver.auth import start_auth_service
 import os
 
 

@@ -1,21 +1,17 @@
 """Twitter 采集器 — BaseCollector 实现
 
-与 zhihu 采集器不同，Twitter timeline 是单源 feed（非分用户模式），
-因此覆盖 sync() 方法实现独立的采集流程。
+数据来源：OmniHub 的 twitter 平台（``omnihub read https://x.com/home``），
+复用浏览器登录态读取 X 首页 For You 推荐流。
 
 采集的推文同时写入 tweets 表和 recommend_contents 表，
 使 Twitter 内容进入推荐系统。
 
-断点续采：
-    增量模式下从 collector_sync_metadata.last_cursor 续拉，
-    全量模式从空 cursor 拉。翻页由 collector 在此处控制，
-    adapter 只负责单页抓取。
-
-增量停止条件（时间窗口）：
-    For You 推荐流首页前 N 条 URL 必然命中历史全量同步的入库记录，
-    若仍以"URL 重复 → 停止"判定，增量会永远卡在首页第一行。
-    新策略：URL 重复仅跳过写入（不重写），停止判断改为"整页 timestamp
-    均 < 上次同步截止时间（cutoff）"。解析失败视为新内容，继续翻页。
+OmniHub 通过浏览器登录态渲染并滚动收集 For You 推荐流。OmniHub 自带
+按 coordinate 停在上次位置的“增量”行为；但推荐流排序不稳定，上次位置
+经常出现在顶部，导致每轮只拿到极少量新推文。因此这里每轮都传
+``reset=True``（即 target 加 #omnihub-reset），扫描当前推荐流顶部窗口，
+再由 tweets 表 URL 去重筛出真正的新推文。增量时间窗口（cutoff）保留，
+用于判断整页是否全部早于上次成功同步时间。
 """
 
 import json
@@ -42,16 +38,15 @@ logger = logging.getLogger(__name__)
 class TwitterCollector(BaseCollector):
     """Twitter 数据采集器
 
-    采集用户首页时间线（Home Timeline）。与框架其他采集器不同，
+    数据来自 OmniHub 读取的 X 首页 For You 推荐流。与框架其他采集器不同，
     Twitter 是单源 feed，不涉及"关注用户→逐用户文章"模式。
 
     采集流程:
-        1. 确定 limit（增量50 / 全量1000）
+        1. 每次同步都让 OmniHub 清空已读位置（#omnihub-reset），读当前
+           For You 推荐流顶部窗口；是否新增由 tweets 表 URL 去重判断
         2. 增量模式计算时间锚点 _compute_incremental_cutoff（UTC datetime）
-        3. 循环调用 adapter.fetch_timeline() 获取推文
-        4. 逐条写入 tweets 表，URL 重复仅跳过写入，不触发停止
-        5. 增量停止判断:整页 timestamp 均 < cutoff → NO_MORE（继续推进 cursor 避免死循环）
-           全量停止判断:沿用框架默认（翻到 cursor 为空或达到 limit 上限）
+        3. 逐条写入 tweets 表，URL 重复仅跳过写入，不触发停止
+        4. For You 是快照流，无本地 cursor；一次调用即完成本轮同步
     """
 
     source = "twitter"
@@ -79,16 +74,14 @@ class TwitterCollector(BaseCollector):
     def sync(self, sync_type: SyncType) -> SyncResult:
         """采集入口：单源 feed 采集流程
 
-        翻页由本方法控制。增量模式下，先从
-        collector_sync_metadata.last_cursor 续拉；
-        全量模式从首页开始。
+        推荐流在两次同步之间没有稳定分页游标。每轮都让 OmniHub 清空
+        已读位置后重新扫描当前顶部窗口，本地用 DB URL 去重。
 
         Args:
-            sync_type: FULL（全量/每天/最多1000条）
-                       或 INCREMENTAL（增量/每2h/最多50条）
+            sync_type: FULL（全量/每天）或 INCREMENTAL（增量/每2h）
 
         Returns:
-            SyncResult: 采集结果（含最终 cursor，由 poller 写入 metadata）
+            SyncResult: 采集结果（cursor 对 OmniHub 适配器恒为空）
         """
         limit = 50 if sync_type == SyncType.INCREMENTAL else 1000
         page_size = 20
@@ -100,11 +93,7 @@ class TwitterCollector(BaseCollector):
             if sync_type == SyncType.INCREMENTAL:
                 repo = CollectorMetadataRepo(db)
                 resume_cursor = repo.get_last_cursor(self.source, sync_type)
-                if resume_cursor:
-                    logger.info(
-                        "增量模式：从上次 cursor '%s...' 续拉",
-                        resume_cursor[:30],
-                    )
+                # 旧 adapter 的断点游标；OmniHub adapter 不使用它
                 cursor = resume_cursor or ""
                 cutoff = self._compute_incremental_cutoff(db)
                 logger.info(
@@ -126,6 +115,7 @@ class TwitterCollector(BaseCollector):
                     tweets, result = self._adapter.fetch_timeline_page(
                         limit=page_limit,
                         cursor=cursor,
+                        reset=True,
                     )
                 except Exception as e:
                     logger.error("Failed to fetch timeline: %s", e)
@@ -176,7 +166,10 @@ class TwitterCollector(BaseCollector):
                 cursor = result.cursor or ""
 
                 if not cursor:
-                    last_status = CollectorStatus.NO_MORE
+                    # 这一页已全部处理完，且没有下一页（OmniHub 快照即是如此）
+                    last_status = (
+                        CollectorStatus.SUCCESS if tweets else CollectorStatus.NO_MORE
+                    )
                     break
 
                 # 增量模式 + 整页都旧 → 翻页已完成,触发 NO_MORE
