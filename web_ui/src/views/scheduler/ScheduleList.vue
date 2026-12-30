@@ -100,6 +100,7 @@
           <a-select v-model="formData.source" placeholder="选择采集源">
             <a-option value="zhihu">知乎</a-option>
             <a-option value="twitter">Twitter</a-option>
+            <a-option value="hackernews">HackerNews</a-option>
             <a-option value="wx">微信</a-option>
             <a-option value="bilibili">B站</a-option>
           </a-select>

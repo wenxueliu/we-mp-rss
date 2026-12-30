@@ -26,6 +26,7 @@ def run_collector():
     from collectors.framework.poller import start_polling
     from collectors.zhihu.collector import ZhihuCollector
     from collectors.twitter.collector import TwitterCollector
+    from collectors.hackernews.collector import HackerNewsCollector
     from collectors.wx.collector import WxCollector
     from collectors.bilibili.collector import BilibiliFavoriteCollector, BilibiliDynamicCollector
 
@@ -52,6 +53,7 @@ def run_collector():
     collector_map = {
         "zhihu": ZhihuCollector(),
         "twitter": TwitterCollector(),
+        "hackernews": HackerNewsCollector(),
         "wx": WxCollector(),
         "bilibili": BilibiliFavoriteCollector(),
         "bilibili_dynamic": BilibiliDynamicCollector(),

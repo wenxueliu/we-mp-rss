@@ -23,6 +23,7 @@ from collectors.framework.metadata import CollectorMetadataRepo
 from collectors.zhihu.collector import ZhihuCollector
 from collectors.wx.collector import WxCollector
 from collectors.twitter.collector import TwitterCollector
+from collectors.hackernews.collector import HackerNewsCollector
 from collectors.bilibili.collector import BilibiliFavoriteCollector, BilibiliDynamicCollector
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,12 @@ def _ensure_collectors(db: Session):
                     full_sync_cron=crons.get("full", ""),
                     incremental_sync_cron=crons.get("incremental", ""),
                 )
+            elif source == "hackernews":
+                _scheduler.register_collector(
+                    HackerNewsCollector(),
+                    full_sync_cron=crons.get("full", ""),
+                    incremental_sync_cron=crons.get("incremental", ""),
+                )
             elif source == "bilibili":
                 _scheduler.register_collector(
                     BilibiliFavoriteCollector(),
@@ -89,6 +96,8 @@ def _ensure_collectors(db: Session):
             _scheduler.register_collector(WxCollector())
         if "twitter" not in registered_sources:
             _scheduler.register_collector(TwitterCollector())
+        if "hackernews" not in registered_sources:
+            _scheduler.register_collector(HackerNewsCollector())
         if "bilibili" not in registered_sources:
             _scheduler.register_collector(BilibiliFavoriteCollector())
         if "bilibili_dynamic" not in registered_sources:
